@@ -101,7 +101,7 @@ class LifeRules(unittest.TestCase):
         self.assertEqual(reread.desktop_context()["preference"],"nap")
         self.assertEqual(reread.desktop_context()["theme"],"night")
 
-    def test_autonomous_eat_and_empty_pantry_request_free_cookie(self):
+    def test_autonomous_eat_and_empty_pantry_requires_paid_cookie(self):
         s=self.state
         s.life["fullness"]=43
         r=s.life_tick(online=True)
@@ -116,10 +116,22 @@ class LifeRules(unittest.TestCase):
         self.assertEqual(s.life_tick(online=True)["event"],"food_request")
         self.now +=15
         self.assertIsNone(s.life_tick(online=True))
-        self.assertEqual(s.feed_food()["event"],"food_free")
+        fullness=s.life["fullness"]
+        denied=s.feed_food()
+        self.assertEqual(denied["event"],"feed_denied")
+        self.assertFalse(denied["ok"])
+        self.assertNotIn("receipt_id",denied)
         self.assertEqual(s.life["coins"],0)
         self.assertEqual(s.life["foods"]["cookie"],0)
+        self.assertEqual(s.life["fullness"],fullness)
         self.assertIn("life_snack", GameState(self.path).data["memories"])
+        self.assertFalse(s.buy_food("cookie")["ok"])
+        s.life["coins"]=4
+        self.assertTrue(s.buy_food("cookie",2)["ok"])
+        self.assertEqual(s.life["coins"],0)
+        self.assertTrue(s.feed_food("cookie")["ok"])
+        self.assertEqual(s.life["foods"]["cookie"],1)
+        # Original playful second-cookie discovery still requires real stock.
         self.assertEqual(s.feed_food()["event"],"feed_skipped")
         self.assertIn("cookie",s.data["journal"])
 

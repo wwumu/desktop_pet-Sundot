@@ -38,6 +38,8 @@ DECOR = {
     "bells": ("风铃", "#b4a1ce", "带回一张小径的全部种子", "curious", "叮咚！是风先敲的门，不是我。"),
     "kettle": ("露珠水壶", "#80b9aa", "让第一朵花开", "happy", "嘘，它装的不是茶，是刚收的露珠。"),
     "stone": ("月牙踏石", "#aaafbd", "走通挑战小径、赢下旋风关，或让三种花开", "jump", "我踩着月亮了！只有一小片。"),
+    "soft_cushion": ("庭院软垫", "#e7ba95", "生活小铺购买，纯装饰", "idle", "软软的颜色放在这里很合适。"),
+    "tea_table": ("陶瓷小茶桌", "#c4cfad", "生活小铺购买，纯装饰", "idle", "给小茶桌留个位置，庭院又多了一处可爱的角落。"),
 }
 BADGES = {
     "first_trail": ("拾光邮票", "第一次走通逐光小径。"),
@@ -116,10 +118,13 @@ LIFE_WEARABLES = {
     "leaf_pin": ("小叶发卡", 8, "一片新绿，和向日葵发卡一起戴。"),
     "amber_scarf": ("蜂蜜围巾", 12, "像秋日阳光那样暖洋洋。"),
     "night_bow": ("月夜蝴蝶结", 12, "一小片紫色的晚霞。"),
+    "star_clip": ("星星发夹", 9, "一颗暖金色的小星星，戴在向日葵的另一侧。"),
+    "daisy_bow": ("雏菊蝴蝶结", 11, "小雏菊与奶油色缎带，给今天添一点温柔。"),
 }
 # Decorations remain freely earnable in the original game; spending coins is optional.
 # Milestone-specific wind chimes/stepping stone stay tied to play/flower achievements.
-LIFE_DECOR_PRICES = {"lamp": 9, "bench": 12, "kettle": 9}
+LIFE_DECOR_PRICES = {"lamp": 9, "bench": 12, "kettle": 9, "soft_cushion": 8, "tea_table": 10}
+SHOP_ONLY_DECOR = frozenset(("soft_cushion","tea_table"))
 LIFE_FREQUENCIES = {"quiet": (300, 600), "normal": (150, 300), "lively": (45, 100)}
 LIFE_PREFERENCES = {"natural": "随心日常", "read": "喜欢读绘本", "garden": "喜欢照料花", "nap": "喜欢小睡"}
 LIFE_HUNGER_THRESHOLD = 53.0
@@ -128,6 +133,8 @@ LIFE_DECAY_SECONDS = 90.0
 LIFE_REQUEST_COOLDOWN = 900.0
 LIFE_SECOND_REQUEST_THRESHOLD = 35.0
 LIFE_SNACK_COOLDOWN = 75.0
+LIFE_AUTO_WORK_COOLDOWN = 600.0
+LIFE_EMPTY_WALLET_WAIT = 180.0
 
 SETTINGS = {"size": 1.0, "always_on_top": True, "position": None, "quiet": False,
             "life_auto": True, "life_bubbles": True, "life_frequency": "normal", "life_wander": False,
@@ -139,7 +146,7 @@ def _life_default(now: float | None = None) -> dict[str, Any]:
     return {"fullness": 57.0, "coins": 20, "foods": {"cookie": 4, "seed": 2, "cake": 1},
             "activity": None, "owned": [], "equipped": None, "last_tick": now,
             "last_ate": 0.0, "last_request": 0.0, "last_ambient": now,
-            "ambient_due": now + 45., "last_activity_update": now,
+            "ambient_due": now + 45., "last_activity_update": now, "last_auto_work": 0.,
             "completed": {k: 0 for k in LIFE_ACTIVITIES}, "self_fed": False, "request_stage": 0}
 
 
@@ -268,7 +275,7 @@ def _restore(value: dict) -> dict:
         equipped = raw_life.get("equipped")
         if isinstance(equipped, str) and equipped in life["owned"]:
             life["equipped"] = equipped
-        for key in ("last_tick", "last_ate", "last_request", "last_ambient", "last_activity_update"):
+        for key in ("last_tick", "last_ate", "last_request", "last_ambient", "last_activity_update", "last_auto_work"):
             life[key] = _number(raw_life.get(key), life[key], 0., now)
         life["ambient_due"] = _number(raw_life.get("ambient_due"), life["ambient_due"], 0., now + 600.)
         prior_request = 1 if life["last_request"] and not any(life["foods"].values()) and life["fullness"] <= LIFE_HUNGER_THRESHOLD else 0
@@ -336,6 +343,7 @@ class GameState:
         self._recent_lines: dict[str, str] = {}
         self._scene_cursor = 0
         self._life_online = False
+        self._empty_wallet_since = None
         self._life_frequency = self.settings["life_frequency"]
         self._life_save_at = time.time()
         self._sync_ecology(advance=False)
@@ -543,6 +551,8 @@ class GameState:
         # Clear the completed activity before allowing another tick; only once.
         self.life["activity"] = None
         self.life["coins"] = min(999999, self.life["coins"] + coins)
+        if coins:
+            self._empty_wallet_since=None
         complete = self.life["completed"]
         complete[job_id] = min(999999, complete.get(job_id, 0) + 1)
         if job_id == "garden":
@@ -569,7 +579,8 @@ class GameState:
                       completed_at=job["ends_at"])
         return result
 
-    def buy_food(self, food_id: str, quantity: int = 1) -> dict:
+    def buy_food(self, food_id: str, quantity: int = 1, *, now: float | None = None, automatic: bool = False) -> dict:
+        now = self._life_clock(now)
         if food_id not in LIFE_FOODS or type(quantity) is not int or not 1 <= quantity <= 99:
             return life_reaction("idle", "这次买不了这种零食。", "purchase_denied", ok=False)
         name, price, _, _ = LIFE_FOODS[food_id]
@@ -577,12 +588,15 @@ class GameState:
         if stock[food_id] + quantity > 99:
             return life_reaction("idle", "零食篮已经很满啦。", "purchase_denied", ok=False)
         if self.life["coins"] < price * quantity:
-            return life_reaction("idle", "零钱暂时不够。普通饼干可以免费喂，不必硬做任务。", "purchase_denied", ok=False)
+            return life_reaction("idle", "零钱暂时不够。可以等花店值班结束后再补零食。", "purchase_denied", ok=False)
         self.life["coins"] -= price * quantity
+        self._empty_wallet_since=None
         stock[food_id] += quantity
         self.life["request_stage"] = 0
-        self._life_save()
-        return life_reaction("happy", f"零食篮新增 {quantity} 份{name}。", "food_purchased")
+        self._life_save(now)
+        if automatic:
+            return self._life_response("happy",f"自己花了 {price * quantity} 枚零钱，买了 {quantity} 份{name}。","food_purchased",automatic=True)
+        return life_reaction("happy",f"零食篮新增 {quantity} 份{name}。","food_purchased")
 
     def feed_food(self, food_id: str | None = None, *, now: float | None = None,
                   automatic: bool = False) -> dict:
@@ -590,7 +604,11 @@ class GameState:
         stock = self.life["foods"]
         if food_id is not None and food_id not in LIFE_FOODS:
             return life_reaction("idle", "没找到这种零食。", "feed_denied", ok=False)
-        # Preserve the playful V1 second-cookie interaction; nothing disappears.
+        chosen = food_id or next((k for k in LIFE_FOODS if stock.get(k, 0) > 0), None)
+        if chosen is None or stock.get(chosen, 0) <= 0:
+            return life_reaction("curious", "" if automatic else "零食篮没有这份点心啦，去生活小屋补货吧。",
+                                 "feed_denied", ok=False)
+        # Preserve the playful V1 second-cookie interaction when food exists; nothing disappears.
         if self.life["last_ate"] > 0 and now - self.life["last_ate"] < 55:
             if not automatic:
                 if self._discover("cookie"):
@@ -600,14 +618,8 @@ class GameState:
             return life_reaction("idle", "", "feed_skipped", ok=False)
         if self.life["fullness"] >= 96.:
             return self._life_response("shy", "肚子圆圆的，待会再吃吧。", "feed_skipped", ok=False, automatic=automatic)
-        chosen = food_id or next((k for k in LIFE_FOODS if stock.get(k, 0) > 0), "cookie")
-        free = stock.get(chosen, 0) <= 0
-        if free and (automatic or chosen != "cookie"):
-            return life_reaction("curious", "" if automatic else "篮子里没有这种点心。可以先喂免费的普通饼干。",
-                                 "feed_denied", ok=False)
         name, _, fullness, _ = LIFE_FOODS[chosen]
-        if not free:
-            stock[chosen] -= 1
+        stock[chosen] -= 1
         self.life["fullness"] = min(100., self.life["fullness"] + fullness)
         if not any(stock.values()) and self.life["fullness"] <= LIFE_HUNGER_THRESHOLD:
             self.life["request_stage"] = 1
@@ -620,17 +632,15 @@ class GameState:
         self.life["last_ambient"] = now
         self.life["ambient_due"] = now + 65.
         self._life_save(now)
-        if free:
-            line = "免费普通饼干也很好吃！放心，不用为了我忙着赚零钱。"
-        elif automatic:
+        if automatic:
             line = f"有点饿，自己从零食篮里拿了一份{name}。咔嚓！"
         else:
             line = f"收到{name}！" + self._line("feed", "咔嚓。证据消失了。", "把好味道收藏进肚子里。", "想给院里的小鸟留一点碎屑。")
-        result=self._life_response("eat", line, "auto_eat" if automatic else ("food_free" if free else "feed"), automatic=automatic)
+        result=self._life_response("eat", line, "auto_eat" if automatic else "feed", automatic=automatic)
         result.update(food_id=chosen,receipt_id=f"food:{chosen}:{now:.6f}",consumed_at=now)
         return result
 
-    def begin_activity(self, activity_id: str, *, now: float | None = None) -> dict:
+    def begin_activity(self, activity_id: str, *, now: float | None = None, automatic: bool = False) -> dict:
         now = self._life_clock(now)
         if activity_id not in LIFE_ACTIVITIES:
             return life_reaction("idle", "没有这个生活活动。", "activity_denied", ok=False)
@@ -640,9 +650,11 @@ class GameState:
         name, duration, _, animation, _ = LIFE_ACTIVITIES[activity_id]
         self.life["activity"] = {"id": activity_id, "started_at": now, "ends_at": now + duration}
         self.life["last_activity_update"] = now
+        if automatic:
+            self.life["last_auto_work"] = now
         self._life_save(now)
-        line = f"准备{ name }啦！" + ("刚才的小事已经结算。" if prior else "")
-        result=self._life_response(animation, line, "activity_start")
+        line = "零钱不多啦，我去小花店扎几束花，回来买点心。" if automatic else f"准备{ name }啦！" + ("刚才的小事已经结算。" if prior else "")
+        result=self._life_response(animation, line, "activity_start",automatic=automatic)
         if prior is not None:
             # A new explicit activity may settle an already elapsed one.
             # Preserve that genuine completion receipt for local journals;
@@ -672,6 +684,7 @@ class GameState:
         if self.life["coins"] < price:
             return life_reaction("idle", "还缺一点零钱，不着急。", "purchase_denied", ok=False)
         self.life["coins"] -= price
+        self._empty_wallet_since=None
         self.life["owned"].append(item_id)
         self.life["equipped"] = item_id
         self._life_save()
@@ -691,13 +704,16 @@ class GameState:
             return life_reaction("idle", "庭院里已经有这个摆件啦。", "purchase_denied", ok=False)
         price = LIFE_DECOR_PRICES[key]
         if self.life["coins"] < price:
-            return life_reaction("idle", "零钱暂时不够。原来的玩法也会免费解锁它哦。", "purchase_denied", ok=False)
+            line="零钱暂时不够；这件纯装饰可以等攒够再买。" if key in SHOP_ONLY_DECOR else "零钱暂时不够。原来的玩法也会免费解锁它哦。"
+            return life_reaction("idle",line,"purchase_denied",ok=False)
         self.life["coins"] -= price
+        self._empty_wallet_since=None
         self._add("decor", key)
         self._life_save()
         return self._life_response("happy", f"{DECOR[key][0]}已送到庭院，可以去摆放了！", "decor_purchased")
 
-    def life_tick(self, now: float | None = None, *, online: bool = True) -> dict | None:
+    def life_tick(self, now: float | None = None, *, online: bool = True,
+                  economy_allowed: bool | None = None) -> dict | None:
         """Advance only safe online satiety, settle wall-clock activities once.
 
         The first tick after launch (and any explicit offline tick) does not
@@ -716,8 +732,15 @@ class GameState:
                 life["ambient_due"] = min(life["ambient_due"], now + 100)
             self._life_frequency = frequency
         elapsed = now - life["last_tick"]
-        if online and self._life_online and 0 < elapsed <= 90:
+        continuous_online = online and self._life_online and 0 < elapsed <= 90
+        if continuous_online:
             life["fullness"] = max(LIFE_FULLNESS_FLOOR, life["fullness"] - elapsed / LIFE_DECAY_SECONDS)
+        # A recently emptied wallet is not an immediate demand to work.
+        # Restart/hidden/suspended time never accumulates this online wait.
+        if not continuous_online or life["coins"] != 0:
+            self._empty_wallet_since = None
+        elif self._empty_wallet_since is None:
+            self._empty_wallet_since = now
         self._life_online = online
         life["last_tick"] = now
         ecology = self.data["ecology"]
@@ -741,9 +764,39 @@ class GameState:
             return None
         job = life["activity"]
         asleep_job = job is not None and job["id"] == "nap"
-        if not asleep_job and life["fullness"] <= LIFE_HUNGER_THRESHOLD and (life["last_ate"] == 0 or now - life["last_ate"] >= LIFE_SNACK_COOLDOWN):
-            if any(life["foods"].values()):
-                return self.feed_food(now=now, automatic=True)
+        hunger_due = life["fullness"] <= LIFE_HUNGER_THRESHOLD and (life["last_ate"] == 0 or now - life["last_ate"] >= LIFE_SNACK_COOLDOWN)
+        stocked = any(life["foods"].values())
+        if not asleep_job and hunger_due and stocked:
+            return self.feed_food(now=now, automatic=True)
+        # Only the actual visible desktop arbiter authorizes new economic
+        # choices. An old save, offline settlement, panel, sleep or busy pose
+        # cannot create a new job or debit a purchase.
+        safe = (economy_allowed is True and continuous_online and job is None and
+                not self._sleeping and not self.settings.get("quiet",False))
+        cheapest = min(LIFE_FOODS,key=lambda key:LIFE_FOODS[key][1])
+        price = LIFE_FOODS[cheapest][1]
+        if safe and hunger_due and not stocked and life["coins"] >= price:
+            # Choose a single affordable real food. Compare each portion
+            # with the current hunger and preserve positive variety weights
+            # even on a limited budget. Deep hunger favors larger portions,
+            # while near-threshold hunger and scarce money favor thrift.
+            affordable=[key for key,item in LIFE_FOODS.items() if item[1]<=life["coins"]]
+            desired=max(0.,75.-life["fullness"])
+            weights=[(1.+max(0.,1.-abs(LIFE_FOODS[key][2]-desired)/40.)) /
+                     (1.+LIFE_FOODS[key][1]/max(1.,life["coins"]-1.))
+                     for key in affordable]
+            chosen=random.choices(affordable,weights=weights,k=1)[0]
+            # Purchase and actual eating remain separate real transactions.
+            return self.buy_food(chosen,1,now=now,automatic=True)
+        broke_and_needs_food = hunger_due and not stocked and life["coins"] < price
+        zero_long_enough = (life["coins"] == 0 and self._empty_wallet_since is not None and
+                            now-self._empty_wallet_since >= LIFE_EMPTY_WALLET_WAIT)
+        work_ready = not life["last_auto_work"] or now-life["last_auto_work"] >= LIFE_AUTO_WORK_COOLDOWN
+        if safe and work_ready and (broke_and_needs_food or zero_long_enough):
+            # Existing five-minute job and genuine +7 completion, not a
+            # parallel job or fake paycheck. Its start timestamp persists.
+            return self.begin_activity("shop",now=now,automatic=True)
+        if not asleep_job and job is None and hunger_due and not stocked and (economy_allowed is None or safe):
             stage = life.get("request_stage", 0)
             show_request = self.settings.get("life_bubbles", True) and not self.settings.get("quiet", False)
             followup = stage == 1 and life["fullness"] <= LIFE_SECOND_REQUEST_THRESHOLD and now - life["last_request"] >= LIFE_REQUEST_COOLDOWN
@@ -753,8 +806,8 @@ class GameState:
                 life["last_ambient"] = now
                 life["ambient_due"] = now + 65.
                 self._life_save(now)
-                line = ("唔姆，零食篮空啦。要不赏我一块普通饼干？免费的也可以喔。"
-                        if stage == 0 else "肚子空空的，不过不用着急。什么时候有空，给我一块普通饼干就好。")
+                line = ("零食篮空啦。等有零钱，或者有空的时候，我再去补一份点心。"
+                        if stage == 0 else "肚子有点空，不过不用着急。慢慢攒够零钱就好。")
                 return self._life_response("curious", line, "food_request", automatic=True)
         job = life["activity"]
         if job is not None:
@@ -965,6 +1018,8 @@ class GameState:
                 coins += amount
                 new.append(BADGES[badge][0])
         self.life["coins"] = min(999999, self.life["coins"] + coins)
+        if coins:
+            self._empty_wallet_since=None
         self.save()
         line = "花束的心意已经寄出去啦。"
         if new:

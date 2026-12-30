@@ -364,7 +364,7 @@ def tools_schema() -> list[dict]:
     return [
         _tool("inspect_pet", "请求在本地面板展示公开游戏状态；玩家确认后展示，不自动上传结果。"),
         _tool("express", "请求在本地播放情绪表情；玩家确认后才执行。", "mood", tuple(MOODS)),
-        _tool("feed_food", "请求投喂一种虚拟零食；可能消耗游戏库存，绝不直接执行。", "food_id", tuple(FOODS)),
+        _tool("feed_food", "请求投喂一种已有库存的虚拟零食；成功才消耗一份库存，缺货不会免费获得或自动购买，绝不直接执行。", "food_id", tuple(FOODS)),
         _tool("begin_activity", "请求安排一种现有虚拟活动；玩家确认后按游戏规则结算。", "activity_id", tuple(ACTIVITIES)),
         _tool("cancel_activity", "请求取消当前虚拟活动；玩家确认后按游戏规则执行。"),
     ]

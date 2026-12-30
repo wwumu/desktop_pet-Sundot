@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QAbstractButton, QCheckBox, QDialog, QFrame, QGri
 
 from state import BADGES, DECOR, DIARY, FLOWERS, POTS, SLOTS, GameState
 import state as _model
-from garden_scene import Art, GardenScene, MemoryArt
+from garden_scene import Art, GardenScene, MemoryArt, fitted
 from garden_environment import VisualPreferences, environment
 try:
     from garden_workshop import WorkshopWidget
@@ -210,7 +210,7 @@ def _decor(p: QPainter, key: str | None) -> None:
         _line(p, 33, 25, 43, 14, "#6fa598", 4.)
         _box(p, 37, 11, 8, 5, 1.5, "#8ec4b3")
         _line(p, 18, 17, 31, 17, "#5e8b80", 2)
-    else:
+    elif key == "stone":
         _ellipse(p, 6, 20, 36, 20, color)
         _ellipse(p, 10, 17, 28, 17, "#c4c6d3")
         _ellipse(p, 21, 20, 10, 10, "#f0e5ad")
@@ -309,9 +309,10 @@ class PotTile(QAbstractButton):
 
 
 class DecorTile(QAbstractButton):
-    def __init__(self, index):
+    def __init__(self, index, art=None):
         super().__init__()
         self.index = index
+        self.art = art
         self.key = None
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMinimumSize(101, 51)
@@ -336,7 +337,10 @@ class DecorTile(QAbstractButton):
         _box(p, 1, 1, w-2, h-2, 8, fill, "#b1ba89" if active else "#ddd2b2")
         p.save()
         p.translate(3, 0)
-        _decor(p, self.key)
+        if self.key in _model.SHOP_ONLY_DECOR and self.art is not None:
+            fitted(p,self.art.get(self.key),QRectF(1,2,44,42))
+        else:
+            _decor(p, self.key)
         p.restore()
         content = DECOR[self.key][0] if self.key else "空置"
         _text(p, QRectF(50, 8, w-56, 20), content, 12, "#4b5136", bold=bool(self.key))
@@ -519,7 +523,7 @@ class GardenWindow(QWidget):
         grid = QGridLayout()
         grid.setHorizontalSpacing(7)
         grid.setVerticalSpacing(5)
-        self.decor_tiles = [DecorTile(i) for i in range(SLOTS)]
+        self.decor_tiles = [DecorTile(i,self._art) for i in range(SLOTS)]
         for i, tile in enumerate(self.decor_tiles):
             grid.addWidget(tile, i//3, i%3)
             tile.clicked.connect(lambda checked=False, idx=i: self._decor_menu(idx))
@@ -800,8 +804,11 @@ class GardenWindow(QWidget):
             _leaf(p, 21, 32, -154, .62, "#96ab76")
             _bloom(p, kind, 22, 17, 11)
         elif kind in DECOR:
-            p.scale(.9, .93)
-            _decor(p, kind)
+            if kind in _model.SHOP_ONLY_DECOR:
+                fitted(p,self._art.get(kind),QRectF(1,1,42,42),align_floor=False)
+            else:
+                p.scale(.9, .93)
+                _decor(p, kind)
         else:
             _ellipse(p, 7, 7, 30, 30, "#e9cd82")
             _ellipse(p, 10, 10, 24, 24, "#f4df9f")

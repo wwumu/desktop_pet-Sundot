@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QProgressBar,
     QPushButton, QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget, QMessageBox,
 )
-from state import DECOR, FLOWERS, LIFE_FOODS, LIFE_ACTIVITIES, LIFE_WEARABLES, LIFE_DECOR_PRICES
+from state import DECOR, FLOWERS, LIFE_FOODS, LIFE_ACTIVITIES, LIFE_WEARABLES, LIFE_DECOR_PRICES, SHOP_ONLY_DECOR
 
 CREAM = "#fff9eb"
 INK = "#59442b"
@@ -228,6 +228,9 @@ class LifeWindow(QDialog):
         self.activity_rows = {}
         self.wear_rows = {}
         self.decor_rows = {}
+        self._shop_art_ready={key:not QPixmap(str(self.assets/folder/(key+".png"))).isNull()
+                              for folder,keys in (("life",("star_clip","daisy_bow")),
+                                                  ("garden",SHOP_ONLY_DECOR)) for key in keys}
         self.controls = {}
         self.setObjectName("lifeWindow")
         self.setWindowTitle("Sundot · 生活小屋")
@@ -318,7 +321,7 @@ class LifeWindow(QDialog):
         return meta, actions
 
     def _make_food_page(self, layout):
-        self._section(layout, "餐桌和零食篮", "她会自己从篮子里取食；右键她也能直接投喂。空篮可免费喂普通饼干，不用担心饥饿惩罚。")
+        self._section(layout, "餐桌和零食篮", "她会自己从篮子里取食；饿时空篮会按饱腹和预算挑选一份点心。缺钱时闲下来会去小花店值班，不用担心饥饿惩罚。")
         icons = {"cookie":("饼",""),"seed":("籽","sunflower"),"cake":("糕","")}
         for key,(name,cost,fullness,desc) in LIFE_FOODS.items():
             mark, alternate = icons.get(key,("食",""))
@@ -362,7 +365,7 @@ class LifeWindow(QDialog):
 
     def _make_shop_page(self, layout):
         self._section(layout,"窗边衣柜","零钱都是游戏内货币。喜爱的装扮可以收藏、穿戴或卸下。")
-        marks = {"leaf_pin":"叶","amber_scarf":"暖","night_bow":"月"}
+        marks = {"leaf_pin":"叶","amber_scarf":"暖","night_bow":"月","star_clip":"星","daisy_bow":"花"}
         for key,(name,price,desc) in LIFE_WEARABLES.items():
             meta, buttons = self._item(layout,key,marks.get(key,"饰"),name,desc)
             choose = _button("",lambda checked=False,k=key:self._choose_wearable(k))
@@ -371,11 +374,11 @@ class LifeWindow(QDialog):
         self.remove_wearable=_button("换回原来的样子",lambda:self._act("equip_wearable",None),secondary=True)
         layout.addWidget(self.remove_wearable)
 
-        self._section(layout,"小小摆件铺","购买后会进入你的庭院收藏，可立即在庭院中摆放；原有玩法仍可免费解锁。")
+        self._section(layout,"小小摆件铺","购买后会进入你的庭院收藏，可立即在庭院中摆放；部分旧摆件仍可通过原玩法解锁。")
         for key,price in LIFE_DECOR_PRICES.items():
             decoration=DECOR.get(key,(key,))
             name=decoration[0]
-            note=f"也可免费获得：{decoration[2]}。" if len(decoration)>2 else "可带回庭院的小摆件。"
+            note="仅小铺购买；可摆放、移动或收起，不改变花园生态或奖励。" if key in SHOP_ONLY_DECOR else f"也可免费获得：{decoration[2]}。"
             meta,buttons=self._item(layout,key,"物",name,note)
             buy=_button(f"带回家 · {price}",lambda checked=False,k=key:self._act("buy_decor",k),secondary=True)
             buttons.addWidget(buy)
@@ -385,7 +388,7 @@ class LifeWindow(QDialog):
     def _make_settings_page(self, layout):
         self._section(layout,"把节奏交给你","日常系统只观察自己的游戏状态，不监听电脑上的其他应用，也不会自动弹出窗口。")
         for key,title,desc in (
-            ("life_auto","自主进食与日常提示","允许她自己取用零食、给出日常小提示。基础眨眼、坐姿依然保留，散步单独设置。"),
+            ("life_auto","自主生活与自助补给","允许她自己取用、购买点心，缺钱时闲下来去小花店值班，并给出日常小提示。散步仍单独设置。"),
             ("life_routine","每日作息与生活习惯","按本地时间生成当天的柔和作息，只有空闲时才做生活小事。关闭后仍保留旧版日常、投食和游戏进度。"),
             ("life_bubbles","日常小气泡","关闭后不显示自动日常台词，主动摸头、投食仍有反馈。"),
             ("life_wander","短距离散步","允许空闲时小小移动，默认关闭，避免遮挡其他应用。"),
@@ -555,8 +558,8 @@ class LifeWindow(QDialog):
             _,price,gain,_=LIFE_FOODS[key]
             count=life["foods"][key]
             meta.setText(f"库存 {count} 份 · 饱腹 +{gain}")
-            feed.setText("免费喂" if key=="cookie" and not count else "喂一份")
-            feed.setEnabled(count>0 or key=="cookie")
+            feed.setText("喂一份" if count else "缺货")
+            feed.setEnabled(count>0)
             buy.setEnabled(coins>=price and count<99)
             many.setEnabled(coins>=price*3 and count<=96)
         for key,(meta,start) in self.activity_rows.items():
@@ -574,14 +577,20 @@ class LifeWindow(QDialog):
             equipped=key==life["equipped"]
             meta.setText("正在穿戴" if equipped else "已收藏" if owned else f"{price} 枚零钱")
             choose.setText("已穿戴" if equipped else "穿戴" if owned else f"购买并穿戴 · {price}")
-            choose.setEnabled(not equipped and (owned or coins>=price))
+            ready=self._shop_art_ready.get(key,True)
+            choose.setEnabled(ready and not equipped and (owned or coins>=price))
+            if not ready:
+                choose.setText("美术资源缺失")
         self.remove_wearable.setEnabled(life["equipped"] is not None)
         for key,(meta,buy) in self.decor_rows.items():
             price=LIFE_DECOR_PRICES[key]
             owned=key in self.state.data["decor"]
             meta.setText("已在庭院收藏" if owned else f"{price} 枚零钱")
             buy.setText("已收藏" if owned else f"带回家 · {price}")
-            buy.setEnabled(not owned and coins>=price)
+            ready=self._shop_art_ready.get(key,True)
+            buy.setEnabled(ready and not owned and coins>=price)
+            if not ready:
+                buy.setText("美术资源缺失")
         for key,box in self.controls.items():
             with QSignalBlocker(box):
                 box.setChecked(bool(self.state.settings.get(key,key not in ("life_wander","life_desk_prop"))))

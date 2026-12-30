@@ -81,7 +81,7 @@ def persistent_data_root(install: Path, frozen: bool) -> Path:
     install = Path(install)
     if not frozen:
         return install / "data_v2"
-    if install.name.casefold() == "sundot" and install.parent.name.casefold() in {"dist", "dist_v2", "dist_v2_1", "dist_v3", "dist_v4", "dist_v4_1", "dist_v4_2", "dist_v4_2_1"}:
+    if install.name.casefold() == "sundot" and install.parent.name.casefold() in {"dist", "dist_v2", "dist_v2_1", "dist_v3", "dist_v4", "dist_v4_1", "dist_v4_2", "dist_v4_2_1", "dist_v4_2_2"}:
         project = install.parent.parent
         if (project / "main.py").is_file() and (project / "build.cmd").is_file():
             return project / "data_v2"
@@ -355,8 +355,8 @@ class SundotApp:
         for key, action in self.food_actions.items():
             name, _, _, _ = LIFE_FOODS[key]
             count = life["foods"][key]
-            action.setText(f"{name} · {count} 份" if count or key != "cookie" else f"{name} · 免费")
-            action.setEnabled(count > 0 or key == "cookie")
+            action.setText(f"{name} · {count} 份" if count else f"{name} · 缺货")
+            action.setEnabled(count > 0)
         self.activity_status.setText(activity_brief(life))
         for key, action in self.activity_actions.items():
             name, seconds, coins, _, _ = LIFE_ACTIVITIES[key]
@@ -768,7 +768,7 @@ class SundotApp:
         event_id=result.get("receipt_id")
         if not isinstance(event_id,str) or not event_id:
             return
-        if result.get("event") in {"feed","food_free","auto_eat"} and result.get("food_id") in _CHAT_FOODS:
+        if result.get("event") in {"feed","auto_eat"} and result.get("food_id") in _CHAT_FOODS:
             self._journal_event("food",result["food_id"],event_id,when=result.get("consumed_at"))
         elif result.get("event")=="activity_complete" and result.get("activity_id") in _CHAT_ACTIVITIES:
             # The persisted job's actual due time is the domain completion
@@ -802,7 +802,7 @@ class SundotApp:
                 self._chat_recent_activities.append((activity,time.monotonic(),receipt))
         if not self.state.settings.get("life_routine",True):
             return
-        if result.get("event") in {"feed","food_free","auto_eat"} and result.get("ok") and result.get("food_id"):
+        if result.get("event") in {"feed","auto_eat"} and result.get("ok") and result.get("food_id"):
             self.daily.record_fact("food",result["food_id"],event_id=result.get("receipt_id"))
         elif result.get("event")=="activity_complete" and result.get("ok") and result.get("activity_id"):
             self.daily.record_fact("activity",result["activity_id"],event_id=result.get("receipt_id"))
@@ -896,9 +896,10 @@ class SundotApp:
     def tick_life(self) -> None:
         visible = self.pet.isVisible()
         self.sync_weather_lifecycle()
-        result = self.state.life_tick(online=visible)
-        self._record_receipt(result)
         self.sync_scene_blocker()
+        self.state.sync_sleeping(self.pet.is_sleeping())
+        result = self.state.life_tick(online=visible,economy_allowed=self.pet.can_self_care())
+        self._record_receipt(result)
         self.refresh_life(result)
         if not visible:
             return

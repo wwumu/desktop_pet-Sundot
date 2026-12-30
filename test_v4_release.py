@@ -11,7 +11,7 @@ class V4ReleasePaths(unittest.TestCase):
             root.mkdir()
             for name in ("main.py","build.cmd"):
                 (root/name).touch()
-            for target in ("dist_v3","dist_v4","dist_v4_1","dist_v4_2","dist_v4_2_1"):
+            for target in ("dist_v3","dist_v4","dist_v4_1","dist_v4_2","dist_v4_2_1","dist_v4_2_2"):
                 exe=root/target/"Sundot"
                 exe.mkdir(parents=True)
                 self.assertEqual(persistent_data_root(exe, True), root/"data_v2")

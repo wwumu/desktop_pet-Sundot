@@ -310,7 +310,7 @@ class _Art:
                     self.social_props[toy]=(QPixmap.fromImage(im),im.convertToFormat(QImage.Format.Format_Alpha8))
         self.life_props = {}
         self.life_icons={}
-        for key in ("cookie","leaf_pin","night_bow"):
+        for key in ("cookie","leaf_pin","night_bow","star_clip","daisy_bow"):
             im=QImage(str(directory/"life"/(key+".png")))
             if not im.isNull():
                 self.life_icons[key]=QPixmap.fromImage(im.copy(_alpha_bounds(im)))
@@ -539,10 +539,19 @@ class _QuickPanel(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._timeout=QTimer(self,singleShot=True)
         self._timeout.timeout.connect(self.dismiss)
-        for i,(action,title) in enumerate((("pat","摸摸头"),("feed","给饼干"),("play","陪她玩"),("hello","打招呼"))):
+        for i,(action,title) in enumerate((("pat","摸摸头"),("feed","给零食"),("play","陪她玩"),("hello","打招呼"))):
             btn=_QuickButton(action,title,self)
             btn.setGeometry(5+i*57,6,56,50)
             btn.clicked.connect(lambda checked=False,a=action:self.activate(a))
+            if action=="feed":
+                self.feed_button=btn
+
+    def refresh_food(self):
+        stocked=self.pet._life_has_food
+        self.feed_button.title="给零食" if stocked else "零食篮空"
+        self.feed_button.setAccessibleName(self.feed_button.title)
+        self.feed_button.setEnabled(stocked)
+        self.feed_button.update()
 
     def activate(self,action):
         self.dismiss()
@@ -561,6 +570,7 @@ class _QuickPanel(QWidget):
     def open(self):
         if not self.pet.isVisible():
             return
+        self.refresh_food()
         self.place()
         self.show()
         self._timeout.start(8000)
@@ -791,6 +801,7 @@ class PetWindow(QWidget):
         self._nap_turn_played = False
         self._life_wearable = None
         self._life_hungry = False
+        self._life_has_food = True
         self._life_bubbles = True
         self._life_auto = True
         self._life_wander = False
@@ -1736,6 +1747,8 @@ class PetWindow(QWidget):
                 self._defer_wander(time.monotonic(),fresh=True)
             self._life_frequency = str(settings.get("life_frequency",self._life_frequency))
             self._apply_visitor_settings(settings)
+        self._life_has_food=any(life.get("foods",{}).values())
+        self._quick.refresh_food()
         act=life.get("activity")
         activity=act.get("id") if isinstance(act,dict) else None
         wearable=life.get("equipped")
@@ -1989,6 +2002,18 @@ class PetWindow(QWidget):
         session=self.social_menu_session()
         if session and session.token==token and not self._social_menu_open:
             self._cancel_social("neutral")
+
+    def can_self_care(self) -> bool:
+        """Only an actually free, awake desktop can make a new economy choice."""
+        now=time.monotonic()
+        return bool(self.isVisible() and self._life_auto and not self._quiet and not self._scene_blocked
+                    and not self.social_is_active() and not self._life_activity and not self.is_sleeping()
+                    and not self._clip and self._episode_id is None and not self._wandering
+                    and not self._dragging and self._press is None and self._hover_point is None and not self._visitor_layer.active()
+                    and not self._bubble.isVisible() and not self._quick.isVisible()
+                    and self._ambient_pending is None and not self._ambient_events
+                    and now>=self._direct_until and now>=self._settling_until
+                    and now-self._user_activity>=6.)
 
     def can_idle_comment(self) -> bool:
         now = time.monotonic()
@@ -2963,7 +2988,7 @@ class PetWindow(QWidget):
 
     def _wardrobe(self,p):
         item=self._life_wearable
-        if (item not in ("leaf_pin","amber_scarf","night_bow") or self._frame[0] in (1,2,4,9,10)
+        if (item not in ("leaf_pin","amber_scarf","night_bow","star_clip","daisy_bow") or self._frame[0] in (1,2,4,9,10)
                 or self._art.seat_groups.get(self._frame) in _MOVEMENT_GROUPS
                 or self._art.seat_groups.get(self._frame,"").startswith("episode_nap_")
                 or (self._frame in self._art.seat_hit_layout and self._art.seat_groups.get(self._frame) in _V4_GROUPS)):
@@ -2987,6 +3012,10 @@ class PetWindow(QWidget):
             p.save();p.translate(ax,ay);p.rotate(-8 if item=="night_bow" else -3)
             p.drawPixmap(QRectF(-ww/2,-hh/2,ww,hh),art,QRectF(art.rect()))
             p.restore()
+            return
+        if item in ("star_clip","daisy_bow"):
+            # The new accessories require their actual authored art;
+            # never substitute the old generic bow or leaf.
             return
         if item=="amber_scarf":
             cx=x+w*(.44 if seated else .50);cy=y+h*(.42 if seated else .48)
