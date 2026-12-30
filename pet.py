@@ -1,0 +1,1544 @@
+"""Transparent, local-input-only desktop character for Sundot."""
+from __future__ import annotations
+
+import math
+import random
+import time
+from pathlib import Path
+from typing import Callable
+
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import (
+    QBitmap, QColor, QFont, QFontMetrics, QGuiApplication, QImage, QPainter,
+    QPainterPath, QPen, QPixmap, QRegion,
+)
+from PySide6.QtWidgets import QApplication, QWidget, QAbstractButton
+
+_AA = QPainter.RenderHint.Antialiasing
+_SMOOTH = QPainter.RenderHint.SmoothPixmapTransform
+_WINDOW = Qt.WindowType
+_ATTR = Qt.WidgetAttribute
+_MOUSE = Qt.MouseButton
+_SIZE = QSize(174, 184)
+_CELL = QSize(192, 208)
+_BG, _INK, _LINE = QColor("#fffaf0"), QColor("#493522"), QColor("#d6af73")
+_ROSE, _GOLD = QColor("#f49692"), QColor("#efa93e")
+_SEATED = {"sleep": (-1, 1), "feed": (-1, 2), "wave": (-1, 3),
+           "pleased": (-1, 3), "curious": (-1, 4)}
+_LIFE_POSES = {"read":(-1,5),"garden":(-1,6),"shop":(-1,7),"hungry":(-1,8)}
+# Separate high-resolution action sequences share a foot-locked canvas; these
+# are genuine authored drawings, not scaling effects or pose swaps.
+_SEAT_TIMES = {
+    "idle": (130,65,90,85,70,120),
+    "eat": (160,160,155,240,170,230),
+    "pat": (110,140,260,180,170),
+    "ear": (110,115,145,190),
+    "wake": (160,150,240,180,160),
+    "play": (150,155,180,220,170,165),
+    "read": (160,200,360,180),
+    "garden": (120,150,240,190),
+    "shop": (140,200,240,170),
+    "hungry": (140,150,230,180),
+}
+_ROWS = (
+    ("blink", 0, 6, (95, 70, 90, 85, 90, 120)),
+    ("run_r", 1, 8, (68,) * 8),
+    ("run_l", 2, 8, (68,) * 8),
+    ("wave", 3, 4, (120, 140, 220, 180)),
+    ("jump", 4, 5, (105, 99, 125, 98, 140)),
+    ("failed", 5, 8, (125, 115, 120, 150, 220, 155, 122, 170)),
+    ("curious", 6, 6, (110, 110, 135, 230, 105, 135)),
+    ("feed", 7, 6, (125, 125, 130, 130, 220, 185)),
+    ("pleased", 8, 6, (110, 100, 110, 190, 220, 220)),
+)
+_ALIASES = {
+    "idle": "blink", "happy": "wave", "pet": "pleased", "pat": "pleased",
+    "ears": "curious", "ear": "curious", "flower": "pleased", "tail": "jump",
+    "play": "jump", "wake": "wave", "cheer": "jump", "look": "curious",
+    "eat": "feed", "snack": "feed", "cookie": "feed", "sad": "failed",
+    "shy": "pleased", "blush": "pleased", "read": "pleased",
+    "wait": "curious", "think": "curious", "surprise": "jump",
+    "celebrate": "jump", "win": "jump", "sit": "sitting", "nap": "sleep",
+    "sleeping": "sleep", "rest": "sitting",
+}
+
+
+def _alpha_bounds(img: QImage) -> QRect:
+    if img.isNull():
+        return QRect()
+    if not img.hasAlphaChannel():
+        return img.rect()
+    mask = QBitmap.fromImage(img.createAlphaMask(Qt.ImageConversionFlag.ThresholdDither))
+    rect = QRegion(mask).boundingRect()
+    return rect if not rect.isEmpty() else img.rect()
+
+
+class _Art:
+    def __init__(self, directory: Path):
+        self.images: dict[tuple[int, int], QImage] = {}
+        self.pixmaps: dict[tuple[int, int], QPixmap] = {}
+        self.clips = {}
+        sheet = QImage(str(directory / "spritesheet-extended.png"))
+        if sheet.width() == 1536 and sheet.height() == 2288:
+            # Include poses, not the intentionally unfilled padded atlas cells.
+            for _, row, count, _ in _ROWS:
+                for column in range(count):
+                    self._load(sheet, row, column)
+            self._load(sheet, 0, 6)
+            for row in (9, 10):
+                for column in range(8):
+                    self._load(sheet, row, column)
+        for name, row, count, durations in _ROWS:
+            self.clips[name] = [
+                ((row, c), durations[c], 0.0) for c in range(count)
+                if (row, c) in self.images
+            ]
+        # Sprite coordinates never recenter independently: the illustrated
+        # jump retains vertical motion and all standing frames share a floor.
+        self.standing = _alpha_bounds(self.images.get((0, 6), QImage()))
+        for i, path in enumerate((
+            directory / "sitting.png", directory / "pet" / "sit_sleep.png",
+            directory / "pet" / "sit_eat.png", directory / "pet" / "sit_happy.png",
+            directory / "pet" / "sit_curious.png",
+            directory / "pet" / "life_read.png", directory / "pet" / "life_garden.png",
+            directory / "pet" / "life_shop.png", directory / "pet" / "life_hungry.png",
+        )):
+            seat = QImage(str(path))
+            if seat.isNull():
+                continue
+            trim = _alpha_bounds(seat)
+            if not trim.isEmpty():
+                seat = seat.copy(trim).scaled(
+                    QSize(370, 426), Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            self.images[(-1, i)] = seat
+            self.pixmaps[(-1, i)] = QPixmap.fromImage(seat)
+        self.seat_clips={}
+        self.seat_layout={}
+        self.seat_groups={}
+        for group,(action,times) in enumerate(_SEAT_TIMES.items()):
+            drawings=[]
+            for i in range(12):
+                path=directory/"pet"/"anim"/f"{action}_{i}.png"
+                if not path.is_file():
+                    path=directory/"pet"/"anim"/f"{action}_{i:02d}.png"
+                if not path.is_file():
+                    break
+                img=QImage(str(path))
+                if img.isNull():
+                    break
+                drawings.append(img)
+            if len(drawings)<2 or any(im.size()!=drawings[0].size() for im in drawings):
+                continue
+            # Restrict huge source canvas uniformly for memory; all drawings
+            # retain identical geometry and transparency through playback.
+            target_size=drawings[0].size()
+            if target_size.height()>900 or target_size.width()>700:
+                target_size.scale(QSize(700,900),Qt.AspectRatioMode.KeepAspectRatio)
+                drawings=[im.scaled(target_size,Qt.AspectRatioMode.IgnoreAspectRatio,Qt.TransformationMode.SmoothTransformation) for im in drawings]
+            anchor=_alpha_bounds(drawings[0])
+            if target_size==QSize(480,540):
+                # The authored 480x540 action canvases use a common shoe
+                # anchor (215,520); lock all groups to one scale and baseline.
+                # Center the art bounds, retaining the tail's natural offset.
+                anchor=QRect(104,26,272,494)
+            if anchor.height()<10 or anchor.width()<10:
+                continue
+            seq=[]
+            for i,im in enumerate(drawings):
+                key=(-1,20+group*12+i)
+                self.images[key]=im
+                self.pixmaps[key]=QPixmap.fromImage(im)
+                self.seat_layout[key]=anchor
+                self.seat_groups[key]=action
+                duration=times[min(i,len(times)-1)] if len(drawings)>=len(times)-1 else times[round(i*(len(times)-1)/(len(drawings)-1))]
+                seq.append((key,duration,0.0))
+            self.seat_clips[action]=seq
+        self.home = (0, 6) if (0, 6) in self.images else (-1, 0)
+        self.ecology_visitors={}
+        for species in ("bee","butterfly","ladybug","sparrow","moth","frog"):
+            im=QImage(str(directory/"ecology"/(species+".png")))
+            if not im.isNull():
+                im=im.copy(_alpha_bounds(im)).scaled(QSize(192,192),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation)
+                self.ecology_visitors[species]=QPixmap.fromImage(im)
+        self.life_props = {}
+        self.life_icons={}
+        for key in ("cookie","leaf_pin","night_bow"):
+            im=QImage(str(directory/"life"/(key+".png")))
+            if not im.isNull():
+                self.life_icons[key]=QPixmap.fromImage(im.copy(_alpha_bounds(im)))
+        for name,key in (("read","book"),("garden","kettle"),("shop","sunflower")):
+            im=QImage(str(directory/"garden"/(key+".png")))
+            if not im.isNull():
+                self.life_props[name]=QPixmap.fromImage(im.copy(_alpha_bounds(im)))
+        # Rendering retains every full-color, full-resolution QPixmap. The
+        # companion QImages are used solely for alpha hit testing and geometry,
+        # so store a one-byte mask once all visual crops/anchors are computed.
+        for frame_key,source in self.images.items():
+            alpha=source.convertToFormat(QImage.Format.Format_Alpha8)
+            if not alpha.isNull() and alpha.size()==source.size():
+                self.images[frame_key]=alpha
+
+    def _load(self, sheet: QImage, row: int, column: int) -> None:
+        key = (row, column)
+        img = sheet.copy(column * _CELL.width(), row * _CELL.height(), _CELL.width(), _CELL.height())
+        self.images[key] = img
+        self.pixmaps[key] = QPixmap.fromImage(img)
+
+
+class _Bubble(QWidget):
+    """Separate click-through, non-activating speech window."""
+    def __init__(self, pet: "PetWindow"):
+        super().__init__(pet, _WINDOW.Tool | _WINDOW.FramelessWindowHint |
+                         _WINDOW.WindowDoesNotAcceptFocus | _WINDOW.WindowTransparentForInput)
+        self.pet = pet
+        self.setAttribute(_ATTR.WA_TranslucentBackground)
+        self.setAttribute(_ATTR.WA_ShowWithoutActivating)
+        self.setAttribute(_ATTR.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._text = ""
+        self._until = 0.0
+        self._below = False
+        self._anchor = 0.0
+        self._font = QFont("Microsoft YaHei UI")
+        self._font.setPixelSize(14)
+        self._timer = QTimer(self, interval=42)
+        self._timer.timeout.connect(self._tick)
+
+    def say(self, text: str) -> None:
+        text = " ".join(text.split()).strip()
+        if not text or not self.pet.isVisible():
+            return
+        self._text = text[:139] + ("…" if len(text) > 139 else "")
+        self.setAccessibleName(self._text)
+        self._until = time.monotonic() + min(5.9, max(2.3, 1.4 + len(text) * 0.095))
+        self.place()
+        self.show()
+        self.update()
+        self._timer.start()
+
+    def dismiss(self) -> None:
+        self._timer.stop()
+        self.hide()
+
+    def place(self) -> None:
+        screen = self.pet._get_screen(self.pet.frameGeometry().center())
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        m = QFontMetrics(self._font)
+        width = min(280, max(100, m.horizontalAdvance(self._text) + 34), area.width())
+        text_h = m.boundingRect(QRect(0, 0, max(35, width - 30), 180),
+                               Qt.TextFlag.TextWordWrap, self._text).height()
+        height = text_h + 34
+        anchor = self.pet.x() + self.pet.width() // 2
+        x = min(max(anchor - width // 2, area.left()), area.right() - width + 1)
+        self._anchor = min(max(anchor - x, 21), width - 21)
+        top = self.pet.y() + round(self.pet._scale * 13)
+        self._below = top - height < area.top()
+        y = self.pet.y() + self.pet.height() - 2 if self._below else top - height + 2
+        y = min(max(y, area.top()), area.bottom() - height + 1)
+        self.setGeometry(x, y, width, height)
+
+    def _tick(self) -> None:
+        left = self._until - time.monotonic()
+        if left <= 0:
+            self.dismiss()
+        elif left < 0.32:
+            self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(_AA)
+        p.setOpacity(max(0.0, min(1.0, (self._until - time.monotonic()) / 0.30)))
+        box = QRectF(2, 10 if self._below else 2, self.width() - 4, self.height() - 13)
+        shape = QPainterPath()
+        shape.addRoundedRect(box, 12, 12)
+        tail = QPainterPath()
+        y = box.top() if self._below else box.bottom()
+        sign = -1 if self._below else 1
+        tail.moveTo(self._anchor - 6, y - sign)
+        tail.lineTo(self._anchor + 2, y + sign * 7)
+        tail.lineTo(self._anchor + 7, y - sign)
+        tail.closeSubpath()
+        shape = shape.united(tail)
+        p.setPen(QPen(_LINE, 1.3))
+        p.setBrush(_BG)
+        p.drawPath(shape)
+        p.setPen(_INK)
+        p.setFont(self._font)
+        p.drawText(box.adjusted(12, 6, -12, -7),
+                   Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self._text)
+
+
+class _QuickButton(QAbstractButton):
+    def __init__(self, action, title, parent):
+        super().__init__(parent)
+        self.action, self.title = action, title
+        self.setAccessibleName(title)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+
+    def paintEvent(self, event):
+        p=QPainter(self); p.setRenderHint(_AA)
+        active=self.underMouse() or self.isDown()
+        p.setPen(QPen(QColor("#cab17e" if active else "#e3d4b0"),1.0))
+        p.setBrush(QColor("#f8ebbb" if active else "#fff7e5"))
+        p.drawRoundedRect(QRectF(1,1,self.width()-2,self.height()-2),9,9)
+        p.save()
+        p.translate(self.width()/2,17.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        if self.action=="pat":
+            heart=QPainterPath(QPointF(0,9))
+            heart.cubicTo(-22,-3,-8,-15,0,-5)
+            heart.cubicTo(8,-15,22,-3,0,9)
+            p.setBrush(QColor("#e89589"));p.drawPath(heart)
+            p.setBrush(QColor("#ffe1c4"));p.drawEllipse(QRectF(-8,-8,4,4))
+        elif self.action=="feed":
+            art=self.parent().pet._art.life_icons.get("cookie")
+            if art and not art.isNull():
+                p.setRenderHint(_SMOOTH)
+                p.drawPixmap(QRectF(-12,-12,24,24),art,QRectF(art.rect()))
+            else:
+                p.setBrush(QColor("#c98b4a"));p.drawEllipse(QRectF(-11,-11,22,22))
+                p.setBrush(QColor("#edc280"));p.drawEllipse(QRectF(-9,-10,18,19))
+                p.setBrush(QColor("#9a603b"))
+                for x,y in ((-4,-4),(4,-6),(2,2),(-5,5),(5,6)):
+                    p.drawEllipse(QRectF(x-1.3,y-1.1,2.6,2.2))
+        elif self.action=="play":
+            p.setPen(QPen(QColor("#96865c"),2.4,Qt.PenStyle.SolidLine,Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(-11,10),QPointF(3,-8))
+            p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor("#9aab77"))
+            p.drawEllipse(QRectF(4,-10,7,12));p.setBrush(QColor("#e6ac74"))
+            p.drawEllipse(QRectF(-1,-13,7,10));p.setBrush(QColor("#e8ad91"))
+            p.drawEllipse(QRectF(3,-5,10,5))
+        else:
+            p.setBrush(QColor("#f0c173"))
+            for i in range(8):
+                p.save();p.rotate(i*45);p.drawEllipse(QRectF(-3,-13,6,8));p.restore()
+            p.setBrush(QColor("#d19c52"));p.drawEllipse(QRectF(-8,-8,16,16))
+            p.setBrush(QColor("#6f4d2f"))
+            p.drawEllipse(QRectF(-3,-3,2,2));p.drawEllipse(QRectF(1,-3,2,2))
+            p.setPen(QPen(QColor("#6f4d2f"),1.0))
+            p.drawArc(QRectF(-3,0,6,4),180*16,180*16)
+        p.restore()
+        font=QFont("Microsoft YaHei UI");font.setPixelSize(11)
+        p.setFont(font);p.setPen(_INK)
+        p.drawText(QRectF(0,self.height()-20,self.width(),18),Qt.AlignmentFlag.AlignCenter,self.title)
+
+
+class _QuickPanel(QWidget):
+    """A deliberately opened, temporary action strip; never tracks desktop input."""
+    def __init__(self, pet):
+        super().__init__(pet,_WINDOW.Tool | _WINDOW.FramelessWindowHint | _WINDOW.WindowDoesNotAcceptFocus)
+        self.pet = pet
+        self.setWindowTitle("Sundot 的小动作")
+        self.setAttribute(_ATTR.WA_TranslucentBackground)
+        self.setAttribute(_ATTR.WA_ShowWithoutActivating)
+        self.setFixedSize(238,62)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._timeout=QTimer(self,singleShot=True)
+        self._timeout.timeout.connect(self.dismiss)
+        for i,(action,title) in enumerate((("pat","摸摸头"),("feed","给饼干"),("play","逗猫棒"),("hello","打招呼"))):
+            btn=_QuickButton(action,title,self)
+            btn.setGeometry(5+i*57,6,56,50)
+            btn.clicked.connect(lambda checked=False,a=action:self.activate(a))
+
+    def activate(self,action):
+        self.dismiss()
+        self.pet._user_activity=time.monotonic()
+        if self.pet.is_sleeping() and action=="hello":
+            action="wake"
+        self.pet._emit(action)
+
+    def dismiss(self):
+        self._timeout.stop()
+        self.hide()
+
+    def open(self):
+        if not self.pet.isVisible():
+            return
+        self.place()
+        self.show()
+        self._timeout.start(8000)
+
+    def place(self):
+        screen=self.pet._get_screen(self.pet.frameGeometry().center())
+        if screen is None:
+            return
+        r=screen.availableGeometry()
+        x=min(max(self.pet.frameGeometry().center().x()-self.width()//2,r.left()),r.right()-self.width()+1)
+        y=self.pet.y()-self.height()+10
+        if y<r.top():
+            y=min(r.bottom()-self.height()+1,self.pet.y()+self.pet.height())
+        self.move(x,y)
+
+    def paintEvent(self,event):
+        p=QPainter(self);p.setRenderHint(_AA)
+        p.setPen(QPen(QColor("#b99a69"),1.1));p.setBrush(QColor("#faefd2"))
+        p.drawRoundedRect(QRectF(1,1,self.width()-3,self.height()-3),13,13)
+
+
+class _VisitorLayer(QWidget):
+    """Input-transparent artwork within the existing pet rectangle.
+
+    A separate Tool layer keeps the original sprite's native input shape
+    unchanged. Visitors are visual company only and cannot be clicked.
+    """
+    def __init__(self, pet):
+        flags=(_WINDOW.Tool | _WINDOW.FramelessWindowHint |
+               _WINDOW.WindowDoesNotAcceptFocus | _WINDOW.WindowTransparentForInput)
+        super().__init__(pet,flags)
+        self.pet=pet
+        self.setWindowTitle("Sundot · 小访客")
+        self.setAttribute(_ATTR.WA_TranslucentBackground)
+        self.setAttribute(_ATTR.WA_ShowWithoutActivating)
+        self.setAttribute(_ATTR.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.species=""
+        self.started=0.
+        self.duration=0.
+        self.side=1
+        self._timer=QTimer(self,interval=75)
+        self._timer.timeout.connect(self._tick)
+
+    def active(self):
+        return bool(self.species) and self.isVisible()
+
+    def arrive(self,species,duration):
+        self.dismiss()
+        self.species,self.duration=species,float(duration)
+        self.started=time.monotonic()
+        self.side=random.choice((-1,1))
+        self.setGeometry(self.pet.frameGeometry())
+        self.show()
+        self._timer.start()
+        self.update()
+
+    def dismiss(self):
+        self._timer.stop()
+        self.species=""
+        self.hide()
+
+    def _tick(self):
+        if (not self.species or not self.pet._visitor_allowed() or
+                time.monotonic()-self.started>=self.duration):
+            self.dismiss()
+            return
+        self.update()
+
+    def paintEvent(self,event):
+        pm=self.pet._art.ecology_visitors.get(self.species)
+        if not pm or pm.isNull() or self.duration<=0:
+            return
+        t=max(0.,time.monotonic()-self.started)
+        a=min(1.,t/.8,max(0.,(self.duration-t)/.85))
+        if a<=0:
+            return
+        p=QPainter(self);p.setRenderHint(_AA);p.setRenderHint(_SMOOTH)
+        p.scale(self.pet._scale,self.pet._scale);p.setOpacity(a)
+        # Paths deliberately stay in the two empty side gutters; the
+        # illustrated catgirl remains unobscured and the top-level geometry
+        # never reaches beyond the original pet.
+        flight=self.species in ("bee","butterfly","moth")
+        width={"bee":19,"butterfly":26,"moth":24,"ladybug":13,
+               "sparrow":27,"frog":25}.get(self.species,22)
+        height=width*pm.height()/max(1,pm.width())
+        if height>31:
+            width*=31/height;height=31
+        if flight:
+            cx=(24 if self.side<0 else 150)+self.side*5*math.sin(t*.93)
+            cy=51+19*math.sin(t*.66+.5)
+            angle=self.side*6*math.sin(t*1.5)
+        elif self.species=="ladybug":
+            cx=(34 if self.side<0 else 142)+4*math.sin(t*.8);cy=132+8*math.sin(t*.58)
+            angle=3*math.sin(t*.6)
+        else:
+            cx=(26 if self.side<0 else 147)+5*math.sin(t*.75)
+            hop=max(0.,math.sin(t*1.25))**5*(6 if self.species=="sparrow" else 3)
+            cy=176-height/2-hop;angle=0.
+            p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(91,68,47,33))
+            p.drawEllipse(QRectF(cx-width*.42,175,width*.84,4))
+        # Account for picture aspect and edge clipping at all user scales.
+        cx=min(174-width/2-3,max(width/2+3,cx))
+        cy=min(184-height/2-3,max(height/2+3,cy))
+        p.save();p.translate(cx,cy);p.rotate(angle)
+        p.drawPixmap(QRectF(-width/2,-height/2,width,height),pm,QRectF(pm.rect()))
+        p.restore()
+
+
+class PetWindow(QWidget):
+    """A draggable sprite; the application owns menus, saves and game rules."""
+
+    def __init__(self, assets_path: Path, settings: dict,
+                 on_action: Callable[[str], None], on_menu: Callable[[QPoint], None],
+                 on_position: Callable[[int, int], None]):
+        super().__init__(None)
+        self._on_action = on_action
+        self._on_menu = on_menu
+        self._on_position = on_position
+        self._scale = 1.0
+        self._top = True
+        self._quiet = False
+        self._user_activity = time.monotonic()
+        self._next_caper = self._user_activity + random.uniform(51, 80)
+        self._last_edge = -9999.0
+        self._next_seated_glance = 0.0
+        self._art = _Art(Path(assets_path))
+        self._frame = self._art.home
+        self._offset = 0.0
+        self._rest = "standing"
+        self._ambient_callback = False
+        self._active_action = ""
+        self._hold_triggered = False
+        self._clip: list[tuple[tuple[int, int], int, float]] = []
+        self._clip_index = 0
+        self._repeat = False
+        self._leave_after_clip: str | None = None
+        self._glance: tuple[int, int] | None = None
+        self._press: QPoint | None = None
+        self._start_pos = QPoint()
+        self._dragging = False
+        self._drag_facing = 1
+        self._drag_screen = None
+        self._last_drag_global = QPoint()
+        self._spark_started = 0.0
+        self._spark_kind = ""
+        self._dream_phase = 0
+        self._nap_until = 0.0
+        self._nap_not_before = 0.0
+        self._life_activity = None
+        self._next_activity_motion = float("inf")
+        self._life_wearable = None
+        self._life_hungry = False
+        self._life_bubbles = True
+        self._life_wander = False
+        self._life_frequency = "normal"
+        self._life_visitors = True
+        self._life_preference = "natural"
+        self._visitor_eligible = ()
+        self._visitor_known = set()
+        self._visitor_initialized=False
+        self._visitor_due=float("inf")
+        self._priority_visitor=None
+        self._direct_until = 0.0
+        self._ambient_pending = None
+        self._wandering = False
+        self._wander_start = QPoint()
+        self._wander_target = QPoint()
+        self._wander_screen = None
+        self.setWindowTitle("Sundot · 桌面小猫")
+        self.setAccessibleName("Sundot。左键互动或拖动，右键打开菜单。")
+        self.setObjectName("SundotDesktopPet")
+        self.setWindowFlags(self._flags())
+        self.setAttribute(_ATTR.WA_TranslucentBackground)
+        self.setAttribute(_ATTR.WA_ShowWithoutActivating)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+
+        self._frame_timer = QTimer(self, singleShot=True)
+        self._frame_timer.timeout.connect(self._advance_frame)
+        self._idle_timer = QTimer(self, singleShot=True)
+        self._idle_timer.timeout.connect(self._idle_step)
+        self._spark_timer = QTimer(self, interval=42)
+        self._spark_timer.timeout.connect(self._spark_tick)
+        self._bubble = _Bubble(self)
+        self._quick = _QuickPanel(self)
+        self._visitor_layer = _VisitorLayer(self)
+        self._hold_timer = QTimer(self,singleShot=True)
+        self._hold_timer.timeout.connect(self._held)
+        self._ambient_timer = QTimer(self,singleShot=True)
+        self._ambient_timer.timeout.connect(self._try_ambient)
+        self.apply_settings(settings)
+        pos = settings.get("position")
+        if (isinstance(pos, (tuple, list)) and len(pos) == 2
+                and all(isinstance(c, (int, float)) and math.isfinite(c) and abs(c) < 100_000 for c in pos)):
+            self.move(self._bounded(QPoint(int(pos[0]), int(pos[1]))))
+        else:
+            self._reset(notify=False)
+        app = QGuiApplication.instance()
+        if app is not None:
+            app.screenAdded.connect(self._screen_added)
+            app.screenRemoved.connect(self._layout_changed)
+            for screen in app.screens():
+                screen.availableGeometryChanged.connect(self._layout_changed)
+        self._ready = True
+
+    def _flags(self) -> Qt.WindowType:
+        flags = _WINDOW.Tool | _WINDOW.FramelessWindowHint | _WINDOW.WindowDoesNotAcceptFocus
+        return flags | _WINDOW.WindowStaysOnTopHint if self._top else flags
+
+    def apply_settings(self, settings: dict) -> None:
+        """Apply size multiplier, quiet state and optional topmost preference."""
+        visible, prior = self.isVisible(), self.pos()
+        old_size = self.size()
+        old_top = self._top
+        try:
+            scale = float(settings.get("size", self._scale))
+        except (ValueError, TypeError):
+            scale = 1.0
+        if not math.isfinite(scale):
+            scale = 1.0
+        self._scale = min(2.0, max(0.55, scale))
+        self._quiet = bool(settings.get("quiet", self._quiet))
+        self._life_bubbles = bool(settings.get("life_bubbles", self._life_bubbles))
+        self._life_wander = bool(settings.get("life_wander", self._life_wander))
+        self._life_frequency = str(settings.get("life_frequency",self._life_frequency))
+        self._apply_visitor_settings(settings)
+        if self._quiet or self._scale!=old_size.width()/_SIZE.width() or old_top!=bool(settings.get("always_on_top",self._top)):
+            self._cancel_visitor()
+        if self._quiet and self._art.seat_groups.get(self._frame) in ("read","garden","shop"):
+            self._leave_after_clip=None
+            self._start_clip([])
+        if self._wandering and (self._quiet or not self._life_wander):
+            self._stop_wander()
+        self._top = bool(settings.get("always_on_top", self._top))
+        if old_top != self._top:
+            self._bubble.dismiss()
+            self._quick.dismiss()
+            self.setWindowFlags(self._flags())
+        self.setFixedSize(round(_SIZE.width() * self._scale), round(_SIZE.height() * self._scale))
+        if getattr(self, "_ready", False):
+            # Resize around the character's floor, even when tucked into the tray.
+            base = prior + QPoint((old_size.width() - self.width()) // 2,
+                                  old_size.height() - self.height())
+            self.move(self._bounded(base))
+            if visible and old_top != self._top:
+                self.show()
+            if self.pos() != prior:
+                self._on_position(self.x(), self.y())
+        self.update()
+
+    def _get_screen(self, p: QPoint):
+        screen = QGuiApplication.screenAt(p)
+        if screen is not None:
+            return screen
+        screens = QGuiApplication.screens()
+        if not screens:
+            return None
+        def dist(s):
+            r = s.availableGeometry()
+            dx = p.x() - min(max(p.x(), r.left()), r.right())
+            dy = p.y() - min(max(p.y(), r.top()), r.bottom())
+            return dx * dx + dy * dy
+        return min(screens, key=dist)
+
+    def _bounded(self, pos: QPoint, screen=None) -> QPoint:
+        if screen is None:
+            screen = self._get_screen(pos + QPoint(self.width() // 2, self.height() // 2))
+        if screen is None:
+            return pos
+        r = screen.availableGeometry()
+        # Transparent side gutters are useful for taking the actual illustrated
+        # paws right up to an edge without hiding the character or its menu.
+        overhang = round(25 * self._scale)
+        left, right = r.left() - overhang, r.right() - self.width() + overhang + 1
+        top, bottom = r.top(), r.bottom() - self.height() + 1
+        return QPoint(max(left, min(pos.x(), right)), max(top, min(pos.y(), bottom)))
+
+    def reset_position(self) -> None:
+        self._reset(notify=True)
+
+    def _reset(self, notify: bool) -> None:
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            r = screen.availableGeometry()
+            self.move(self._bounded(QPoint(r.right() - self.width() - 26,
+                                            r.bottom() - self.height() + 1), screen))
+        if notify:
+            self._on_position(self.x(), self.y())
+
+    def _screen_added(self, screen) -> None:
+        screen.availableGeometryChanged.connect(self._layout_changed)
+        self._layout_changed()
+
+    def _layout_changed(self, *args) -> None:
+        self._cancel_visitor()
+        self._stop_wander()
+        p = self._bounded(self.pos())
+        if p != self.pos():
+            self.move(p)
+            if self.isVisible():
+                self._on_position(self.x(), self.y())
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._user_activity = time.monotonic()
+        self._idle_timer.start(3600)
+
+    def hideEvent(self, event) -> None:
+        self._idle_timer.stop()
+        self._frame_timer.stop()
+        self._spark_timer.stop()
+        self._hold_timer.stop()
+        self._cancel_visitor()
+        self._ambient_timer.stop()
+        self._ambient_pending = None
+        self._stop_wander()
+        self._bubble.dismiss()
+        self._quick.dismiss()
+        self._press = None
+        self._dragging = False
+        self._clip = []
+        self._offset = 0.0
+        self._return_to_rest()
+        super().hideEvent(event)
+
+    def moveEvent(self, event) -> None:
+        if hasattr(self,"_visitor_layer"):
+            self._cancel_visitor()
+        if hasattr(self, "_bubble") and self._bubble.isVisible():
+            self._bubble.place()
+        if hasattr(self, "_quick") and self._quick.isVisible():
+            self._quick.place()
+        super().moveEvent(event)
+
+    def _target(self) -> QRectF:
+        if self._frame in self._art.seat_layout:
+            anchor=self._art.seat_layout[self._frame]
+            pic=self._art.pixmaps[self._frame]
+            # Use the first pose's shared baseline and visible height for
+            # every frame. Individual alpha bounding boxes are never used
+            # to recenter or resize during action playback.
+            k=145*self._scale/max(1,anchor.height())
+            ax=anchor.x()+anchor.width()/2.
+            return QRectF(self.width()/2.-ax*k,179*self._scale-(anchor.bottom()+1)*k,
+                          pic.width()*k,pic.height()*k)
+        if self._frame[0] == -1:
+            pic = self._art.pixmaps.get(self._frame)
+            if pic and pic.height() > 0:
+                h = 145 * self._scale
+                w = pic.width() / pic.height() * h
+                return QRectF((self.width() - w) * 0.5, 179 * self._scale - h, w, h)
+        return QRectF((self.width() - 161 * self._scale) * 0.5 + self._offset * self._scale,
+                      10.5 * self._scale, 161 * self._scale, 174.42 * self._scale)
+
+    def _emit(self, action: str, *, ambient: bool = False) -> None:
+        old, old_action = self._ambient_callback, self._active_action
+        self._ambient_callback, self._active_action = ambient, action
+        try:
+            self._on_action(action)
+        finally:
+            self._ambient_callback, self._active_action = old, old_action
+
+    def show_quick_actions(self) -> None:
+        """Explicit quick-action palette; callable from a tray/menu too."""
+        self._cancel_visitor()
+        self._bubble.dismiss()
+        self._quick.open()
+
+    def _held(self) -> None:
+        if self._press is not None and not self._dragging:
+            self._hold_triggered = True
+            self.show_quick_actions()
+
+    def update_life(self, life: dict, settings: dict | None = None) -> None:
+        """Mirror the life controller visually; never change inventory or saves."""
+        if settings is not None:
+            self._life_bubbles = bool(settings.get("life_bubbles", self._life_bubbles))
+            self._life_wander = bool(settings.get("life_wander", self._life_wander))
+            self._life_frequency = str(settings.get("life_frequency",self._life_frequency))
+            self._apply_visitor_settings(settings)
+        act=life.get("activity")
+        activity=act.get("id") if isinstance(act,dict) else None
+        wearable=life.get("equipped")
+        try:
+            hungry=float(life.get("fullness",100.))<=53.
+        except (ValueError,TypeError):
+            hungry=False
+        if (activity,wearable,hungry)!=(self._life_activity,self._life_wearable,self._life_hungry):
+            old_activity=self._life_activity
+            changed_activity=activity!=old_activity
+            self._life_activity,self._life_wearable,self._life_hungry=activity,wearable,hungry
+            if changed_activity:
+                self._next_activity_motion=time.monotonic()+self._activity_gap() if activity in ("read","garden","shop") else float("inf")
+                if self._art.seat_groups.get(self._frame)==old_activity and old_activity in ("read","garden","shop"):
+                    self._leave_after_clip=None
+                    self._start_clip([])
+            if not self._clip and not self._press and not self._dragging:
+                if changed_activity and activity in ("read","garden","shop"):
+                    self._rest="sitting"
+                    self._glance=None
+                self._return_to_rest()
+            else:
+                self.update()
+        if self._wandering and (not self._life_wander or activity):
+            self._stop_wander()
+        if not self._visitor_allowed():
+            self._cancel_visitor()
+
+    set_life_state = update_life
+
+    def _visitor_gap(self) -> float:
+        bounds=(480,900) if self._life_frequency=="lively" else (1050,1800) if self._life_frequency=="quiet" else (720,1500)
+        return random.uniform(*bounds)
+
+    def _apply_visitor_settings(self,settings:dict) -> None:
+        enabled=bool(settings.get("life_visitors",self._life_visitors))
+        pref=settings.get("life_preference",self._life_preference)
+        self._life_preference=pref if pref in ("natural","read","garden","nap") else "natural"
+        if enabled!=self._life_visitors:
+            self._life_visitors=enabled
+            self._cancel_visitor()
+            self._priority_visitor=None
+            self._visitor_due=time.monotonic()+self._visitor_gap() if self._visitor_eligible else float("inf")
+        if not enabled or self._quiet:
+            self._cancel_visitor()
+
+    def update_ecology(self, eligible_ids:list[str], context:dict|None=None) -> None:
+        """Receive eligible/discovered sprite IDs only; never change ecology."""
+        context=context or {}
+        known=set(self._art.ecology_visitors)
+        def ids(values):
+            if not isinstance(values,(list,tuple,set)):
+                return set()
+            return {x for x in values if isinstance(x,str) and x in known}
+        raw=ids(context.get("visitors",eligible_ids))
+        historical=ids(context.get("discovered_ids",())) | raw
+        allowed=ids(eligible_ids)
+        eligible=tuple(sorted(allowed))
+        now=time.monotonic()
+        if not self._visitor_initialized:
+            self._visitor_initialized=True
+            self._visitor_known.update(historical)
+            if eligible:
+                self._visitor_due=now+self._visitor_gap()
+        else:
+            new=(historical | ids(context.get("newly_discovered",()))) - self._visitor_known
+            self._visitor_known.update(historical | new)
+            fresh=sorted(new & raw)
+            if fresh:
+                self._priority_visitor=random.choice(fresh)
+                self._visitor_due=min(self._visitor_due,now+random.uniform(90,180))
+            elif eligible and not math.isfinite(self._visitor_due):
+                self._visitor_due=now+self._visitor_gap()
+        self._visitor_eligible=eligible
+        if self._visitor_layer.active() and not self._visitor_allowed():
+            self._cancel_visitor()
+
+    def _visitor_allowed(self) -> bool:
+        if not (self._life_visitors and self.isVisible() and
+                not self._quiet and not self._life_activity and not self._life_hungry and
+                not self.is_sleeping() and not self._dragging and self._press is None and
+                not self._clip and not self._wandering and not self._bubble.isVisible() and
+                not self._quick.isVisible() and self._ambient_pending is None and
+                self._visitor_eligible and time.monotonic()>=self._direct_until):
+            return False
+        if self._visitor_layer.species and self._visitor_layer.species not in self._visitor_eligible:
+            return False
+        return True
+
+    def is_visitor_active(self) -> bool:
+        """Whether a noninteractive desk visitor is currently visible."""
+        return self._visitor_layer.active()
+
+    def _cancel_visitor(self) -> None:
+        if hasattr(self,"_visitor_layer") and self._visitor_layer.species:
+            self._visitor_layer.dismiss()
+
+    def _maybe_visitor(self, now: float, elapsed: float) -> bool:
+        # Long idleness is desirable, not a veto: ambient wakeups do not
+        # reset the last deliberate user interaction. A due visitor may arrive
+        # in an awake, conflict-free gap even if the user is away for hours.
+        if now<self._visitor_due or elapsed<8 or not self._visitor_allowed():
+            return False
+        priority=self._priority_visitor
+        species=priority if priority in self._visitor_eligible else random.choice(self._visitor_eligible)
+        self._priority_visitor=None
+        self._visitor_due=now+self._visitor_gap()
+        self._visitor_layer.arrive(species,random.uniform(8,14))
+        return True
+
+    def _activity_gap(self) -> float:
+        bounds=(8,18) if self._life_frequency=="lively" else (23,38) if self._life_frequency=="quiet" else (12,25)
+        return random.uniform(*bounds)
+
+    def ambient_react(self, animation: str = "idle", text: str = "") -> None:
+        """Life events use quiet body language and opt-in, brief comments."""
+        if not self.isVisible():
+            return
+        self._cancel_visitor()
+        self._ambient_pending=(str(animation),str(text),time.monotonic()+7.5)
+        self._try_ambient()
+
+    def _try_ambient(self) -> None:
+        if self._ambient_pending is None or not self.isVisible():
+            return
+        animation,text,expiry=self._ambient_pending
+        now=time.monotonic()
+        if now>expiry:
+            self._ambient_pending=None
+            return
+        if self._press is not None or self._dragging or self._quick.isVisible() or self._bubble.isVisible() or now<self._direct_until:
+            self._ambient_timer.start(600)
+            return
+        self._ambient_pending=None
+        self._stop_wander()
+        self._leave_after_clip=None
+        raw=animation.strip().lower()
+        name=_ALIASES.get(raw,raw)
+        was_sleeping=self.is_sleeping()
+        # Preference ambience is selected by the existing life clock.
+        # These borrowed gestures never create an activity or award anything.
+        if not self._life_activity and raw in ("read","garden"):
+            self._rest="sitting";self._glance=None;self._nap_not_before=now+26
+            clip=self._art.seat_clips.get(raw)
+            if clip and not self._quiet:
+                self._start_clip(list(clip)+[(clip[0][0],1600,0.)])
+            elif clip:
+                self._start_clip([(clip[0][0],1800,0.)])
+            else:
+                pose=_LIFE_POSES.get(raw)
+                if pose in self._art.images:
+                    self._start_clip([(pose,1700,0.)])
+                else:
+                    self._start_clip([])
+            if text and self._life_bubbles and not self._quiet:
+                self._bubble.say(text)
+            return
+        if name=="sleep" or self._life_activity=="nap":
+            self._begin_nap(now)
+            self._start_clip([])
+        else:
+            self._rest="sitting"
+            self._glance=None
+            self._nap_not_before=now+26
+            seated=_SEATED.get(name)
+            life_pose=_LIFE_POSES.get(self._life_activity)
+            gesture=("eat" if name=="feed" else "wake" if was_sleeping else
+                     "ear" if name=="curious" and not self._life_activity else
+                     "pat" if name=="pleased" and not self._life_activity else None)
+            sequence=self._art.seat_clips.get(gesture)
+            if sequence:
+                self._start_clip(sequence)
+            elif name=="feed" and seated in self._art.images:
+                self._start_clip([(seated,1250 if not self._quiet else 850,0.0)])
+            elif life_pose in self._art.images:
+                self._start_clip([])
+            elif name in ("wave","jump") and not self._quiet and self._art.clips.get(name):
+                self._start_clip(self._art.clips[name])
+            elif seated in self._art.images and not self._quiet:
+                self._start_clip([(seated,1250,0.0)])
+            else:
+                self._start_clip([])
+        if text and self._life_bubbles and not self._quiet:
+            self._bubble.say(text)
+
+    def _start_wander(self) -> bool:
+        """One short, opt-in walk inside the current work area, without focus."""
+        if self._quiet or not self._life_wander or self._life_activity:
+            return False
+        screen=self._get_screen(self.frameGeometry().center())
+        if screen is None:
+            return False
+        start=self.pos()
+        distance=round(random.uniform(35,66)*self._scale)
+        for sign in random.sample((-1,1),2):
+            target=self._bounded(start+QPoint(sign*distance,0),screen)
+            if abs(target.x()-start.x())>=round(24*self._scale):
+                clip=self._art.clips["run_r" if sign>0 else "run_l"]
+                if not clip:
+                    return False
+                self._wander_start,self._wander_target,self._wander_screen=start,target,screen
+                self._wandering=True
+                self._rest="standing"
+                self._leave_after_clip="sitting"
+                self._start_clip(clip)
+                return True
+        return False
+
+    def _stop_wander(self, rest=True) -> None:
+        if not self._wandering:
+            return
+        self._wandering=False
+        self._frame_timer.stop()
+        self._clip=[]
+        self._offset=0.0
+        if rest:
+            self._rest="sitting"
+            self._leave_after_clip=None
+            self._return_to_rest()
+        if self.pos()!=self._wander_start:
+            self._on_position(self.x(),self.y())
+
+    def _return_to_rest(self) -> None:
+        self._offset = 0.0
+        if self._rest == "sleep":
+            wake=self._art.seat_clips.get("wake")
+            self._frame = wake[0][0] if wake else next((key for key in (_SEATED["sleep"], (8, 3), self._art.home)
+                                if key in self._art.images), self._art.home)
+        elif self._rest == "sitting" and (-1, 0) in self._art.images:
+            activity=self._life_activity or ("hungry" if self._life_hungry else None)
+            pose=_LIFE_POSES.get(activity)
+            motion=self._art.seat_clips.get(activity)
+            neutral=self._art.seat_clips.get("idle")
+            if motion:
+                self._frame=motion[0][0]
+            else:
+                self._frame=pose if pose in self._art.images else neutral[0][0] if neutral else (-1,0)
+        elif self._glance in self._art.images:
+            self._frame = self._glance
+        else:
+            self._frame = self._art.home
+        self.update()
+
+    def _start_clip(self, sequence, repeat: bool = False) -> None:
+        self._frame_timer.stop()
+        self._clip = list(sequence)
+        self._clip_index = 0
+        self._repeat = repeat
+        if not self._clip:
+            self._return_to_rest()
+            return
+        self._show_frame()
+
+    def _show_frame(self) -> None:
+        self._frame, duration, self._offset = self._clip[self._clip_index]
+        if self._wandering:
+            t=(self._clip_index+1)/len(self._clip)
+            dx=self._wander_target.x()-self._wander_start.x()
+            pos=self._wander_start+QPoint(round(dx*t),0)
+            self.move(self._bounded(pos,self._wander_screen))
+        self.update()
+        if self.isVisible():
+            self._frame_timer.start(duration)
+
+    def _advance_frame(self) -> None:
+        if not self._clip:
+            return
+        self._clip_index += 1
+        if self._clip_index < len(self._clip):
+            self._show_frame()
+        elif self._repeat:
+            self._clip_index = 0
+            self._show_frame()
+        else:
+            if self._wandering:
+                self._stop_wander(rest=False)
+            self._clip = []
+            if self._leave_after_clip:
+                self._rest = self._leave_after_clip
+                self._leave_after_clip = None
+            self._return_to_rest()
+
+    def is_sleeping(self) -> bool:
+        """The actual rendered resting state, not a save-file statistic."""
+        return self._rest == "sleep"
+
+    def _begin_nap(self, now: float) -> None:
+        if not self.is_sleeping():
+            self._nap_until = now + random.uniform(130, 235)
+        self._rest = "sleep"
+        self._glance = None
+
+    def react(self, animation: str = "idle", text: str = "", *, action: str | None = None) -> None:
+        """Show a discrete expression; silence unsolicited speech by default."""
+        if not self.isVisible() or self._dragging:
+            return
+        if not self._ambient_callback:
+            self._cancel_visitor()
+            self._stop_wander()
+        context = action if action is not None else self._active_action
+        name = str(animation).strip().lower().replace("-", "_")
+        name = _ALIASES.get(name, name)
+        self._leave_after_clip = None
+        now = time.monotonic()
+        if not self._ambient_callback:
+            self._user_activity = now
+            self._direct_until = now + 1.5
+            self._next_caper = now + random.uniform(57, 100)
+        if name in ("sleep", "sitting"):
+            if name == "sleep":
+                self._begin_nap(now)
+                if not self._ambient_callback:
+                    # Gentle pats prolong a comfortable nap, not awaken her.
+                    self._nap_until = max(self._nap_until, now + 30)
+            else:
+                self._rest = "sitting"
+            self._start_clip([])
+        else:
+            if not self._ambient_callback:
+                # Return to the seat after a direct interaction instead of
+                # abandoning the comfortable resting pose each time.
+                if self._rest == "sitting" or (name == "feed" and _SEATED["feed"] in self._art.images):
+                    self._leave_after_clip = "sitting"
+                self._rest = "standing"
+            seated = _SEATED.get(name)
+            requested=str(animation).strip().lower()
+            animation_action = ("eat" if name=="feed" else
+                      "wake" if context=="wake" or requested=="wake" else
+                      "pat" if context=="pat" or requested=="pat" else
+                      "play" if context=="play" or requested=="play" else
+                      "ear" if context=="ears" or requested=="ears" else
+                      "read" if requested=="read" and self._life_activity=="read" else None)
+            sequence=self._art.seat_clips.get(animation_action)
+            if sequence:
+                self._leave_after_clip="sitting"
+                self._rest="standing"
+                self._start_clip(sequence)
+            elif name=="feed" and self._leave_after_clip=="sitting" and seated in self._art.images:
+                # Only an eating-specific drawing is preferable to the
+                # unrelated standing gestures if the eat strip is absent.
+                self._start_clip([(seated,920,0.0)])
+            else:
+                self._start_clip(self._art.clips.get(name,self._art.clips["curious"]))
+        if not self._ambient_callback:
+            kind = {"pat":"heart","ears":"note","flower":"petal","tail":"heart","feed":"crumb"}.get(context, name)
+            if kind in ("heart","note","petal","crumb","wave","jump","pleased","feed","failed"):
+                self._spark_started, self._spark_kind = time.monotonic(), kind
+                self._spark_timer.start()
+            if text:
+                self._bubble.say(str(text))
+
+    def _idle_step(self) -> None:
+        if not self.isVisible():
+            return
+        now = time.monotonic()
+        elapsed = now - self._user_activity
+        if self._visitor_layer.active():
+            if not self._visitor_allowed():
+                self._cancel_visitor()
+            else:
+                self._idle_timer.start(1200)
+                return
+        if self._press is not None or self._clip or self._bubble.isVisible() or self._quick.isVisible():
+            self._idle_timer.start(1300)
+            return
+        if self._maybe_visitor(now,elapsed):
+            self._idle_timer.start(1200)
+            return
+        if (self._life_activity=="nap" or
+                (elapsed>=122 and not self._life_activity and now>=self._nap_not_before)) and not self.is_sleeping():
+            self._begin_nap(now)
+            self._return_to_rest()
+            self._emit("idle_sleep", ambient=True)
+        elif self.is_sleeping():
+            if not self._quiet and self._life_activity!="nap" and now >= self._nap_until:
+                # No speech/action callback here: an automatic wake is just a
+                # change in how she is resting, not an event to reward.
+                self._rest = "sitting"
+                self._glance = None
+                self._user_activity = now
+                self._next_caper = now + random.uniform(67, 104)
+                self._leave_after_clip = None
+                curious = _SEATED["curious"]
+                if self._art.seat_clips.get("wake"):
+                    self._start_clip(self._art.seat_clips["wake"])
+                elif curious in self._art.images:
+                    self._start_clip([(curious, 820, 0.0)])
+                else:
+                    self._return_to_rest()
+            elif not self._quiet:
+                self._dream_phase = (self._dream_phase + 1) % 6
+                self.update()
+        elif elapsed >= 24 and self._rest != "sitting":
+            self._rest = "sitting"
+            self._glance = None
+            self._return_to_rest()
+        elif elapsed > 15 and now >= self._next_caper and not self._quiet and not self._life_activity and self._glance is None:
+            gap = (65,145) if self._life_frequency=="lively" else (225,400) if self._life_frequency=="quiet" else (115,275)
+            self._next_caper = now + random.uniform(*gap)
+            if self._start_wander():
+                self._idle_timer.start(2700)
+                return
+            if self._life_activity:
+                self._idle_timer.start(3600)
+                return
+            self._leave_after_clip = self._rest
+            self._rest = "standing"
+            sign = -1 if random.random() < 0.58 else 1
+            out = self._art.clips["run_r" if sign > 0 else "run_l"]
+            back = self._art.clips["run_l" if sign > 0 else "run_r"]
+            self._start_clip(
+                [(f, d, sign * 17 * (i + 1) / max(1, len(out))) for i, (f, d, _) in enumerate(out)]
+                + [(f, d, sign * 17 * (1 - (i + 1) / max(1, len(back)))) for i, (f, d, _) in enumerate(back)]
+            )
+        elif self._rest == "sitting" and self._glance is None:
+            action=self._life_activity or ("hungry" if self._life_hungry else "idle")
+            if self._life_activity:
+                if (not self._quiet and now>=self._next_activity_motion and
+                        now>=self._direct_until and self._art.seat_clips.get(action)):
+                    self._next_activity_motion=now+self._activity_gap()
+                    self._start_clip(self._art.seat_clips[action])
+            elif self._art.seat_clips.get(action):
+                self._start_clip(self._art.seat_clips[action])
+        elif self._rest == "standing" and self._glance is None:
+            self._start_clip(self._art.clips["blink"])
+        delay = (2500 if self._quiet else 950) if self.is_sleeping() else round(random.uniform(3300, 6300))
+        self._idle_timer.start(delay)
+
+    def _spark_tick(self) -> None:
+        if not self.isVisible() or time.monotonic() - self._spark_started >= 0.76:
+            self._spark_timer.stop()
+            self._spark_kind = ""
+        self.update()
+
+    def _zone(self, point: QPointF) -> str | None:
+        rect = self._target()
+        if not rect.contains(point):
+            return None
+        im = self._art.images.get(self._frame)
+        if im is None:
+            return "pat" if rect.adjusted(25, 18, -25, -15).contains(point) else None
+        x = min(im.width() - 1, max(0, int((point.x() - rect.x()) / rect.width() * im.width())))
+        y = min(im.height() - 1, max(0, int((point.y() - rect.y()) / rect.height() * im.height())))
+        if im.pixelColor(x, y).alpha() < 24:
+            return None
+        seated = self._frame[0] == -1
+        b = self._art.seat_layout.get(self._frame,im.rect()) if seated else self._art.standing
+        bx, by = (x - b.x()) / max(1, b.width()), (y - b.y()) / max(1, b.height())
+        fx, fy = (0.66, 0.18) if seated else (0.77, 0.20)
+        if ((bx - fx) / .12) ** 2 + ((by - fy) / .077) ** 2 <= 1.0:
+            return "flower"
+        if by < 0.24 and (bx < .32 or bx > .70):
+            return "ears"
+        if bx > (.73 if seated else .80) and .40 < by < .74:
+            return "tail"
+        return "pat" if by < .66 else "play"
+
+    def _look(self, point: QPointF) -> None:
+        if self._clip:
+            return
+        if self._rest == "sitting" and not self._quiet:
+            now = time.monotonic()
+            key = _SEATED["curious"]
+            if key in self._art.images and now >= self._next_seated_glance:
+                self._next_seated_glance = now + 18
+                self._start_clip([(key, 620, 0.0)])
+            return
+        if self._rest != "standing":
+            return
+        if self._quiet:
+            if self._glance is not None:
+                self._glance = None
+                self._return_to_rest()
+            return
+        dx = point.x() - self.width() * 0.50
+        dy = point.y() - self.height() * 0.34
+        if math.hypot(dx, dy) < 16 * self._scale:
+            key = None
+        else:
+            # 16 view tiles are laid out clockwise from north in the atlas.
+            theta = math.atan2(dx, -dy) % (2 * math.pi)
+            k = round(theta * 8 / math.pi) % 16
+            key = (9 + k // 8, k % 8)
+        if key != self._glance:
+            self._glance = key
+            self._return_to_rest()
+
+    def leaveEvent(self, event) -> None:
+        if not self._dragging:
+            self.unsetCursor()
+            self._glance = None
+            if not self._clip:
+                self._return_to_rest()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        zone = self._zone(event.position())
+        if zone is None:
+            event.ignore()
+            return
+        self._cancel_visitor()
+        if event.button() == _MOUSE.LeftButton:
+            self._stop_wander()
+            self._quick.dismiss()
+            self._hold_triggered = False
+            self._press = event.globalPosition().toPoint()
+            self._hold_timer.start(650)
+            self._last_drag_global = self._press
+            self._start_pos = self.pos()
+            self._dragging = False
+            self._drag_screen = self._get_screen(self._press)
+            self._press_zone = zone
+            self._bubble.dismiss()
+            self._user_activity = time.monotonic()
+            event.accept()
+        elif event.button() == _MOUSE.MiddleButton:
+            self.show_quick_actions()
+            event.accept()
+        elif event.button() == _MOUSE.RightButton:
+            self._stop_wander()
+            self._quick.dismiss()
+            self._user_activity = time.monotonic()
+            self._bubble.dismiss()
+            self._on_menu(event.globalPosition().toPoint())
+            event.accept()
+        else:
+            event.ignore()
+
+    def mouseMoveEvent(self, event) -> None:
+        g = event.globalPosition().toPoint()
+        if self._press is not None and event.buttons() & _MOUSE.LeftButton:
+            delta = g - self._press
+            if self._dragging or delta.manhattanLength() >= max(6, QApplication.startDragDistance()):
+                if not self._dragging:
+                    self._hold_timer.stop()
+                    self._hold_triggered = False
+                    self._quick.dismiss()
+                    self._bubble.dismiss()
+                    self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                    self._glance = None
+                    self._dragging = True
+                    # The grab pose follows pointer movement, not desktop-wide input.
+                    self._drag_facing = -1 if delta.x() < 0 else 1
+                    self._start_clip(self._art.clips["run_l" if self._drag_facing < 0 else "run_r"], repeat=True)
+                dx = g.x() - self._last_drag_global.x()
+                facing = -1 if dx < -3 else 1 if dx > 3 else self._drag_facing
+                if facing != self._drag_facing:
+                    self._drag_facing = facing
+                    self._start_clip(self._art.clips["run_l" if facing < 0 else "run_r"], repeat=True)
+                self._last_drag_global = g
+                self._drag_screen = self._get_screen(g)
+                self.move(self._bounded(self._start_pos + delta, self._drag_screen))
+                event.accept()
+                return
+        if self._zone(event.position()) is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._look(event.position())
+        else:
+            self.unsetCursor()
+        event.ignore()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() != _MOUSE.LeftButton or self._press is None:
+            event.ignore()
+            return
+        dragging, zone = self._dragging, self._press_zone
+        held = self._hold_triggered
+        self._hold_timer.stop()
+        self._hold_triggered = False
+        self._press = None
+        self._dragging = False
+        self._user_activity = time.monotonic()
+        if held and not dragging:
+            event.accept()
+            return
+        if dragging:
+            self.unsetCursor()
+            was_asleep = self._rest == "sleep"
+            self._rest = "standing"
+            self._leave_after_clip = None
+            self._start_clip([])
+            self._on_position(self.x(), self.y())
+            if was_asleep:
+                self._emit("wake")
+            screen = self._drag_screen
+            if screen is not None:
+                r = screen.availableGeometry()
+                at_edge = min(abs(self.x() + 25 * self._scale - r.left()),
+                              abs(self.x() + self.width() - 25 * self._scale - (r.right() + 1)),
+                              abs(self.y() + self.height() - (r.bottom() + 1))) < 7
+                if at_edge and self._user_activity - self._last_edge > 13:
+                    self._last_edge = self._user_activity
+                    self._emit("drag_edge")
+        elif self._rest == "sleep":
+            if zone in ("pat", "ears"):
+                self._emit("pat")
+            else:
+                self._rest = "standing"
+                self._return_to_rest()
+                self._emit("wake")
+        else:
+            self._emit(zone)
+        event.accept()
+
+    def event(self, event) -> bool:
+        if event.type() == QEvent.Type.UngrabMouse and getattr(self, "_dragging", False):
+            self._hold_timer.stop()
+            self._press = None
+            self._dragging = False
+            self.unsetCursor()
+            self._start_clip([])
+            self._on_position(self.x(), self.y())
+        return super().event(event)
+
+    def _heart(self, p: QPainter, x: float, y: float, r: float) -> None:
+        path = QPainterPath(QPointF(x, y + r * .85))
+        path.cubicTo(x - r * 1.8, y - r * .23, x - r * .65, y - r * 1.49, x, y - r * .60)
+        path.cubicTo(x + r * .65, y - r * 1.49, x + r * 1.8, y - r * .23, x, y + r * .85)
+        p.drawPath(path)
+
+    def _wardrobe(self,p):
+        item=self._life_wearable
+        if item not in ("leaf_pin","amber_scarf","night_bow") or self._frame[0] in (1,2,4,9,10):
+            return
+        target=self._target()
+        x,y,w,h=(target.x()/self._scale,target.y()/self._scale,
+                 target.width()/self._scale,target.height()/self._scale)
+        seated=self._frame[0]==-1
+        if self._frame in self._art.seat_layout:
+            anchor=self._art.seat_layout[self._frame]
+            image=self._art.images[self._frame]
+            sx,sy=w/image.width(),h/image.height()
+            x+=anchor.x()*sx;y+=anchor.y()*sy
+            w=anchor.width()*sx;h=anchor.height()*sy
+        # The existing sunflower pin on the right ear is never covered.
+        ax=x+w*(.22 if seated else .32); ay=y+h*(.17 if seated else .20)
+        art=self._art.life_icons.get(item)
+        if art and not art.isNull():
+            ratio=min(14/ art.width(),15/art.height())
+            ww,hh=art.width()*ratio,art.height()*ratio
+            p.save();p.translate(ax,ay);p.rotate(-8 if item=="night_bow" else -3)
+            p.drawPixmap(QRectF(-ww/2,-hh/2,ww,hh),art,QRectF(art.rect()))
+            p.restore()
+            return
+        if item=="amber_scarf":
+            cx=x+w*(.44 if seated else .50);cy=y+h*(.42 if seated else .48)
+            scarf=QPainterPath(QPointF(cx-8,cy-3))
+            scarf.cubicTo(cx-9,cy+3,cx+8,cy+6,cx+10,cy-1)
+            scarf.cubicTo(cx+10,cy+3,cx+6,cy+8,cx-6,cy+5)
+            scarf.closeSubpath()
+            p.setPen(QPen(QColor("#a16238"),.65));p.setBrush(QColor("#d69b54"));p.drawPath(scarf)
+            p.setBrush(QColor("#edb264"))
+            p.drawRoundedRect(QRectF(cx+4,cy+3,5,13),1.3,1.3)
+            p.setPen(QPen(QColor("#b37842"),.8))
+            for i in range(2):p.drawLine(QPointF(cx+4+i*3,cy+13),QPointF(cx+4+i*3,cy+16))
+        elif item=="leaf_pin":
+            p.save();p.translate(ax,ay);p.rotate(-35)
+            p.setPen(QPen(QColor("#607650"),.7));p.setBrush(QColor("#9bb677"))
+            path=QPainterPath(QPointF(-6,3))
+            path.cubicTo(-2,-6,3,-8,9,-2)
+            path.cubicTo(5,4,-1,6,-6,3)
+            p.drawPath(path)
+            p.drawLine(QPointF(-4,3),QPointF(7,-2));p.restore()
+        else:
+            p.save();p.translate(ax,ay);p.rotate(-12)
+            p.setPen(QPen(QColor("#5f5f89"),.7));p.setBrush(QColor("#9090b9"))
+            for sign in (-1,1):
+                wing=QPainterPath(QPointF(0,0))
+                wing.cubicTo(sign*13,-10,sign*12,9,0,2)
+                wing.closeSubpath();p.drawPath(wing)
+            p.setBrush(QColor("#c3b7d4"));p.drawEllipse(QRectF(-2.5,-2.5,5,5));p.restore()
+
+    def _life_prop(self,p):
+        activity=self._life_activity
+        desired=_LIFE_POSES.get(activity if activity else "hungry" if self._life_hungry else "")
+        # Full-body activity poses already hold their prop.
+        animation_group=self._art.seat_groups.get(self._frame)
+        if desired is not None and (self._frame==desired or animation_group==(activity or "hungry")):
+            return
+        # Little props occupy a margin near her feet, never a window or panel.
+        if not activity and (not self._life_hungry or self.is_sleeping()):
+            return
+        x,y=30,160
+        p.save();p.translate(x,y)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(100,76,45,40));p.drawEllipse(QRectF(-13,11,27,4))
+        pm=self._art.life_props.get(activity)
+        if pm and not pm.isNull():
+            scale=min(30/pm.width(),35/pm.height())
+            ww,hh=pm.width()*scale,pm.height()*scale
+            p.drawPixmap(QRectF(-ww/2,14-hh,ww,hh),pm,QRectF(pm.rect()))
+            p.restore()
+            return
+        if activity=="read":
+            p.setBrush(QColor("#ab845e"));p.drawRoundedRect(QRectF(-13,-9,26,22),3,3)
+            p.setBrush(QColor("#f7e5b9"));p.drawRoundedRect(QRectF(-11,-10,22,20),2,2)
+            p.setPen(QPen(QColor("#bb9d70"),.85))
+            p.drawLine(QPointF(0,-10),QPointF(0,9))
+            for u in (-9,2):
+                for v in (-5,0,5):p.drawLine(QPointF(u,v),QPointF(u+7,v))
+        elif activity=="garden":
+            p.setBrush(QColor("#8bb6a1"));p.drawRoundedRect(QRectF(-10,-3,18,15),5,5)
+            p.setPen(QPen(QColor("#719b88"),2))
+            p.drawLine(QPointF(7,1),QPointF(16,-7))
+            p.setBrush(Qt.BrushStyle.NoBrush);p.drawArc(QRectF(-16,-6,14,14),80*16,200*16)
+            p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor("#9ac5b3"));p.drawRoundedRect(QRectF(13,-9,7,4),1,1)
+        elif activity=="shop":
+            p.setBrush(QColor("#d6a16b"))
+            pot=QPainterPath(QPointF(-9,4));pot.lineTo(9,4);pot.lineTo(6,12);pot.lineTo(-6,12);pot.closeSubpath();p.drawPath(pot)
+            p.setBrush(QColor("#ebbb86"));p.drawRoundedRect(QRectF(-11,1,22,5),2,2)
+            p.setPen(QPen(QColor("#779254"),1.5));p.drawLine(QPointF(0,2),QPointF(0,-11))
+            p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor("#edbb58"))
+            for i in range(6):
+                p.save();p.translate(0,-13);p.rotate(i*60);p.drawEllipse(QRectF(-2,-8,4,6));p.restore()
+            p.setBrush(QColor("#ad773e"));p.drawEllipse(QRectF(-4,-17,8,8))
+        elif activity=="nap":
+            moon=QPainterPath()
+            moon.addEllipse(QRectF(-10,-8,19,19))
+            cut=QPainterPath();cut.addEllipse(QRectF(-3,-10,16,16))
+            moon=moon.subtracted(cut)
+            p.setBrush(QColor("#e6c98f"));p.drawPath(moon)
+        else:
+            # Empty little feeding bowl instead of a numeric hunger meter.
+            p.setBrush(QColor("#d19f74"))
+            shape=QPainterPath(QPointF(-13,0))
+            shape.cubicTo(-12,11,12,11,13,0);shape.closeSubpath();p.drawPath(shape)
+            p.setBrush(QColor("#f0d1a7"));p.drawEllipse(QRectF(-13,-5,26,9))
+            p.setBrush(QColor("#a47e58"));p.drawEllipse(QRectF(-10,-3,20,5))
+            p.setBrush(QColor("#f5d19b"));p.drawEllipse(QRectF(-5,3,3,3))
+            p.drawEllipse(QRectF(2,3,3,3))
+        p.restore()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(_AA)
+        p.setRenderHint(_SMOOTH)
+        pix = self._art.pixmaps.get(self._frame)
+        if pix and not pix.isNull():
+            p.drawPixmap(self._target(), pix, QRectF(pix.rect()))
+        else:
+            # Interactive placeholder if the distributable has lost its atlas.
+            p.save()
+            p.scale(self._scale, self._scale)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(_GOLD)
+            for j in range(10):
+                theta = j * 2 * math.pi / 10
+                p.drawEllipse(QPointF(87 + 35 * math.cos(theta), 89 + 35 * math.sin(theta)), 13, 13)
+            p.setBrush(_INK)
+            p.drawEllipse(QPointF(87, 89), 28, 28)
+            p.setBrush(_BG)
+            p.drawEllipse(QPointF(78, 85), 3, 4)
+            p.drawEllipse(QPointF(96, 85), 3, 4)
+            p.restore()
+        p.scale(self._scale, self._scale)
+        self._wardrobe(p)
+        self._life_prop(p)
+        if self._rest == "sleep" and not self._quiet:
+            p.setPen(QColor("#957cbd"))
+            for i in range(2):
+                f = QFont("Segoe UI Semibold")
+                f.setPixelSize(11 + i * 4)
+                p.setFont(f)
+                p.setOpacity(.60 + .08 * ((self._dream_phase + i) % 3))
+                p.drawText(QPointF(115 + i * 11, 42 - i * 11 - self._dream_phase % 3), "z")
+        if self._spark_kind:
+            t = (time.monotonic() - self._spark_started) / 0.76
+            if 0 <= t < 1:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setOpacity(min(1., t * 9, (1 - t) * 2.3))
+                for i, dx in enumerate((-1, 1, 1)):
+                    x = 87 + dx * (35 + (15 + i * 3) * t) + i * 4
+                    y = 32 + 12 * i - t * (20 + i * 4)
+                    r = 3.4 + (i % 2)
+                    kind = self._spark_kind
+                    p.setBrush(_ROSE if kind in ("heart","pleased") else _GOLD)
+                    if kind in ("heart","pleased"):
+                        self._heart(p, x, y, r)
+                    elif kind == "crumb":
+                        p.setBrush(QColor("#d1975e"))
+                        p.drawEllipse(QPointF(x,y+9),r*.52,r*.45)
+                    elif kind == "note":
+                        p.setBrush(QColor("#c9a067"))
+                        p.drawEllipse(QPointF(x,y),r,r*.65)
+                        p.setPen(QPen(QColor("#c9a067"),1.2))
+                        p.drawLine(QPointF(x+r*.8,y),QPointF(x+r*.8,y-r*2))
+                        p.drawLine(QPointF(x+r*.8,y-r*2),QPointF(x+r*1.8,y-r*1.6))
+                        p.setPen(Qt.PenStyle.NoPen)
+                    elif kind == "petal":
+                        p.save();p.translate(x,y);p.rotate(25*i-40);p.setBrush(QColor("#e8bf6c"))
+                        p.drawEllipse(QRectF(-r*.7,-r*1.3,r*1.4,r*2.6));p.restore()
+                    else:
+                        spark = QPainterPath(QPointF(x, y - r))
+                        spark.lineTo(x + 1.4, y - 1.5)
+                        spark.lineTo(x + r, y)
+                        spark.lineTo(x + 1.4, y + 1.5)
+                        spark.lineTo(x, y + r)
+                        spark.lineTo(x - 1.4, y + 1.5)
+                        spark.lineTo(x - r, y)
+                        spark.lineTo(x - 1.4, y - 1.5)
+                        spark.closeSubpath()
+                        p.drawPath(spark)

@@ -1,0 +1,658 @@
+"""Sundot's Windows desktop entry point. All runtime data stays with the app."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import os
+import shutil
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+import sys
+import time
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+
+from PySide6.QtCore import QLockFile, QPoint, QTimer, Qt
+from PySide6.QtGui import QActionGroup, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QScrollArea, QSystemTrayIcon
+
+APP_NAME = "Sundot"
+LOG = logging.getLogger(APP_NAME)
+
+MENU_STYLE = """
+QMenu {
+    background: #fff9ed;
+    border: 1px solid #ddc9a4;
+    color: #423b2f;
+    font-size: 13px;
+    padding: 6px;
+}
+QMenu::item {
+    padding: 7px 24px 7px 22px;
+    border-radius: 6px;
+}
+QMenu::item:selected { background: #e6ecd5; color: #303d2b; }
+QMenu::item:disabled { color: #8b7655; }
+QMenu::separator {
+    height: 1px;
+    background: #ecdfc8;
+    margin: 4px 8px;
+}
+"""
+
+SIZES = (
+    ("小巧 · 75%", 0.75),
+    ("标准 · 100%", 1.0),
+    ("放大 · 125%", 1.25),
+    ("大号 · 150%", 1.5),
+)
+
+
+def installation_root() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def asset_root() -> Path:
+    return Path(getattr(sys, "_MEIPASS", installation_root())) / "assets"
+
+
+def persistent_data_root(install: Path, frozen: bool) -> Path:
+    """Keep V2 progress away from V1, and copied green releases portable."""
+    install = Path(install)
+    if not frozen:
+        return install / "data_v2"
+    if install.name.casefold() == "sundot" and install.parent.name.casefold() in {"dist", "dist_v2", "dist_v2_1"}:
+        project = install.parent.parent
+        if (project / "main.py").is_file() and (project / "build.cmd").is_file():
+            return project / "data_v2"
+    return install / "data"
+
+
+LEGACY_FILES = ("path_history.json", "path_history.json.bak", "path_history.bak",
+                "catch_history.json", "catch_history.json.bak", "catch_history.bak",
+                "save.json.bak", "save.json")
+
+
+def migrate_legacy_save(legacy: Path, target: Path) -> list[str]:
+    """With both instance locks held, copy only whitelisted V1 progress.
+
+    Stage each file next to its destination before atomically renaming;
+    skip existing V2 progress and recovery backups, never modify V1.
+    """
+    pending = target / ".migration-v1-pending"
+    resume = pending.exists()
+    if not resume and ((target / "save.json").exists() or (target / "save.json.bak").exists()):
+        return []
+    if not resume and not any((legacy / filename).is_file() for filename in LEGACY_FILES):
+        return []
+    # A failed or interrupted copy can resume: a V1 backup already copied by
+    # this pending transaction must not be mistaken for a completed V2 save.
+    if not resume:
+        pending.touch(exist_ok=False)
+    copied = []
+    for filename in LEGACY_FILES:
+        source, dest = legacy / filename, target / filename
+        if not source.is_file() or dest.exists():
+            continue
+        temp = None
+        try:
+            with source.open("rb") as f, NamedTemporaryFile(dir=target, prefix=".migration-", delete=False) as out:
+                temp = Path(out.name)
+                shutil.copyfileobj(f, out)
+                out.flush()
+                os.fsync(out.fileno())
+            if dest.exists():
+                continue
+            try:
+                # On Windows rename fails rather than replacing an existing file.
+                os.rename(temp, dest)
+                copied.append(filename)
+            except FileExistsError:
+                pass
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+    pending.unlink(missing_ok=True)
+    return copied
+
+
+def garden_refresh_signature(data: dict) -> str:
+    """Visible garden changes, excluding continuously growing cell progress."""
+    from garden_ecology import ecology_summary
+    snapshot = {key: data.get(key) for key in (
+        "pots", "slots", "seeds", "blooms", "decor", "badges", "journal", "memories",
+    )}
+    snapshot["ecology"] = ecology_summary(data)
+    return json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
+
+
+def app_icon(assets: Path) -> QIcon:
+    """Use the artwork if available; retain a recognizable tray icon regardless."""
+    for name in ("sundot.ico", "sundot.png"):
+        path = assets / name
+        if path.is_file():
+            icon = QIcon(str(path))
+            if not icon.isNull():
+                return icon
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#dcaa54"))
+    for index in range(8):
+        angle = math.tau * index / 8
+        x, y = 32 + 19 * math.cos(angle), 32 + 19 * math.sin(angle)
+        painter.drawEllipse(QPoint(round(x), round(y)), 11, 11)
+    painter.setBrush(QColor("#6b4d39"))
+    painter.drawEllipse(QPoint(32, 32), 14, 14)
+    painter.setBrush(QColor("#fff1c7"))
+    for x in (27, 37):
+        painter.drawEllipse(QPoint(x, 31), 2, 3)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class SundotApp:
+    def __init__(self, app: QApplication, data_root: Path, *, use_tray: bool = True):
+        from pet import PetWindow
+        from state import GameState
+
+        self.app = app
+        self.assets = asset_root()
+        self.data_root = data_root
+        self.first_visit = not (data_root / "save.json").exists() and not (data_root / "save.json.bak").exists()
+        self.state = GameState(data_root / "save.json")
+        # Settle completed activities without charging hunger for offline time.
+        self.last_life_result = self.state.life_tick(online=False)
+        self.panels = {}
+        self._garden_sign = None
+        self._stopping = False
+
+        self.icon = app_icon(self.assets)
+        self.app.setWindowIcon(self.icon)
+        self.pet = PetWindow(
+            self.assets, self.state.settings, self.perform_action,
+            self.open_menu, self.store_position,
+        )
+        self.menu = self.make_menu()
+        self.tray = None
+        if use_tray and QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QSystemTrayIcon(self.icon, app)
+            self.tray.setToolTip("Sundot · 小小向日葵庭院")
+            self.tray.setContextMenu(self.menu)
+            self.tray.activated.connect(self.tray_activated)
+            self.tray.show()
+        self.menu.aboutToShow.connect(self.sync_menu)
+        self.sync_menu()
+        self.app.aboutToQuit.connect(self.shutdown)
+        # A small transparent desktop companion is the only startup window.
+        self.pet.show()
+        self.sync_pet_life()
+        self.life_timer = QTimer(self.app, interval=15000)
+        self.life_timer.timeout.connect(self.tick_life)
+        self.life_timer.start()
+        if self.first_visit:
+            self.persist()
+            QTimer.singleShot(1800, self.first_hint)
+
+    def first_hint(self) -> None:
+        if self._stopping or not self.pet.isVisible() or self.panels:
+            return
+        settings = self.state.settings
+        if settings.get("quiet", False) or not settings.get("life_bubbles", True):
+            return
+        # This is a short non-activating pet bubble, never a modal tutorial.
+        self.pet.ambient_react("idle", "长按我试试；右键打开生活小屋和庭院，慢慢逛吧！")
+
+    def make_menu(self) -> QMenu:
+        menu = QMenu()
+        menu.setStyleSheet(MENU_STYLE)
+        heading = menu.addAction("✿  Sundot 的小小庭院")
+        heading.setEnabled(False)
+        self.status_action = menu.addAction("")
+        self.status_action.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction("摸摸头", lambda: self.perform_action("pat"))
+        menu.addAction("逗她玩", lambda: self.perform_action("play"))
+        menu.addAction("打个招呼", lambda: self.perform_action("hello"))
+        from state import LIFE_FOODS, LIFE_ACTIVITIES
+        food = menu.addMenu("投喂小零食")
+        food.setStyleSheet(MENU_STYLE)
+        food.addAction("随手喂一份", lambda: self.perform_action("feed"))
+        self.food_actions = {}
+        for key, (name, _, _, _) in LIFE_FOODS.items():
+            self.food_actions[key] = food.addAction(name, lambda checked=False,key=key: self.life_action("feed_food", key))
+        food.addSeparator()
+        food.addAction("打开餐桌或补充库存", lambda: self.open_life_tab(0))
+        activities = menu.addMenu("安排日常小事")
+        activities.setStyleSheet(MENU_STYLE)
+        self.activity_status = activities.addAction("")
+        self.activity_status.setEnabled(False)
+        self.activity_actions = {}
+        for key, (name, _, _, _, _) in LIFE_ACTIVITIES.items():
+            self.activity_actions[key] = activities.addAction(name, lambda checked=False,key=key: self.life_action("begin_activity", key))
+        self.cancel_activity_option = activities.addAction("取消当前安排", lambda: self.life_action("cancel_activity"))
+        activities.addSeparator()
+        activities.addAction("查看活动计划", lambda: self.open_life_tab(1))
+        menu.addSeparator()
+        menu.addAction("生活小屋", lambda: self.open_panel("life"))
+        menu.addAction("向日葵庭院", lambda: self.open_panel("garden"))
+        games = menu.addMenu("游乐小径")
+        games.setStyleSheet(MENU_STYLE)
+        games.addAction("逐光小径", lambda: self.open_panel("path"))
+        games.addAction("风中的葵花籽", lambda: self.open_panel("catch"))
+        from importlib.util import find_spec
+        if find_spec("bouquet") is not None:
+            games.addAction("花束工坊", lambda: self.open_panel("bouquet"))
+        menu.addSeparator()
+
+        options = menu.addMenu("桌宠设置")
+        options.setStyleSheet(MENU_STYLE)
+        self.top_option = options.addAction("保持置顶")
+        self.top_option.setCheckable(True)
+        self.top_option.triggered.connect(
+            lambda checked: self.change_setting("always_on_top", checked)
+        )
+        self.quiet_option = options.addAction("安静陪伴")
+        self.quiet_option.setCheckable(True)
+        self.quiet_option.triggered.connect(
+            lambda checked: self.change_setting("quiet", checked)
+        )
+        options.addAction("日常陪伴设置", lambda: self.open_life_tab(3))
+        sizes = options.addMenu("桌宠大小")
+        sizes.setStyleSheet(MENU_STYLE)
+        group = QActionGroup(sizes)
+        group.setExclusive(True)
+        self.size_actions = {}
+        for label, value in SIZES:
+            action = sizes.addAction(label)
+            action.setCheckable(True)
+            group.addAction(action)
+            action.triggered.connect(
+                lambda checked, size=value: checked and self.change_setting("size", size)
+            )
+            self.size_actions[value] = action
+        options.addAction("移回屏幕右下角", self.reset_position)
+        self.visible_option = menu.addAction("隐藏桌宠", self.toggle_pet)
+        menu.addAction("退出 Sundot", self.app.quit)
+        return menu
+
+    def sync_menu(self) -> None:
+        from state import LIFE_FOODS, LIFE_ACTIVITIES
+        from life import activity_brief, seconds_text
+        life = self.state.life
+        wellbeing = "吃饱啦" if life["fullness"] >= 85 else "刚刚好" if life["fullness"] >= 53 else "有一点饿"
+        self.status_action.setText(f"{wellbeing} · 零钱 {life['coins']}")
+        for key, action in self.food_actions.items():
+            name, _, _, _ = LIFE_FOODS[key]
+            count = life["foods"][key]
+            action.setText(f"{name} · {count} 份" if count or key != "cookie" else f"{name} · 免费")
+            action.setEnabled(count > 0 or key == "cookie")
+        self.activity_status.setText(activity_brief(life))
+        for key, action in self.activity_actions.items():
+            name, seconds, coins, _, _ = LIFE_ACTIVITIES[key]
+            action.setText(f"{name} · {seconds_text(seconds)}" + (f" · +{coins}" if coins else ""))
+            action.setEnabled(life["activity"] is None)
+        self.cancel_activity_option.setEnabled(life["activity"] is not None)
+        if self.tray is not None:
+            self.tray.setToolTip("Sundot · " + activity_brief(life))
+        self.top_option.setChecked(bool(self.state.settings.get("always_on_top", True)))
+        self.quiet_option.setChecked(bool(self.state.settings.get("quiet", False)))
+        current = self.state.settings.get("size", 1.0)
+        best_size = min(self.size_actions, key=lambda size: abs(size - current))
+        self.size_actions[best_size].setChecked(True)
+        # Hiding the only interactive surface without a tray would strand the app.
+        self.visible_option.setVisible(self.tray is not None)
+        self.visible_option.setText("隐藏桌宠" if self.pet.isVisible() else "显示桌宠")
+
+    def open_menu(self, position: QPoint) -> None:
+        self.menu.popup(position)
+
+    def tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self.toggle_pet()
+
+    def toggle_pet(self) -> None:
+        # Mark the interval offline immediately; never charge hidden time.
+        result = self.state.life_tick(online=False)
+        if self.pet.isVisible():
+            self.pet.hide()
+        else:
+            self.pet.show()
+            self.state.sync_sleeping(self.pet.is_sleeping())
+        self.refresh_life(result)
+        self.sync_menu()
+
+    def store_position(self, x: int, y: int) -> None:
+        target = [int(x), int(y)]
+        if self.state.settings.get("position") != target:
+            self.state.settings["position"] = target
+            self.persist()
+
+    def persist(self) -> bool:
+        if self.state.save() is False:
+            LOG.warning("Local save could not be written.")
+            return False
+        return True
+
+    def change_setting(self, key: str, value: object) -> None:
+        self.state.settings[key] = value
+        self.pet.apply_settings(self.state.settings)
+        self.persist()
+        self.refresh_life()
+
+    def reset_position(self) -> None:
+        self.pet.reset_position()
+        pt = self.pet.pos()
+        self.store_position(pt.x(), pt.y())
+
+    def sync_pet_life(self) -> None:
+        self.pet.update_life(self.state.life, self.state.settings)
+        context = self.state.desktop_context()
+        context.setdefault("discovered_ids", tuple(self.state.data.get("ecology", {}).get("visitors", ())))
+        settings = self.state.settings
+        allowed = (self.pet.isVisible() and settings.get("life_visitors", True)
+                   and not settings.get("quiet", False) and self.state.life.get("activity") is None)
+        # Only already-discovered, still-eligible flower garden visitors can
+        # visit the desktop. The pet owns cadence and all playback timing.
+        ids = list(context.get("visitors", ())) if allowed else []
+        self.pet.update_ecology(ids, context)
+
+    def react(self, animation: str, text: str, *, action: str | None = None) -> None:
+        self.sync_pet_life()
+        if self.pet.isVisible():
+            self.pet.react(animation, text, action=action)
+            self.state.sync_sleeping(self.pet.is_sleeping())
+
+    def refresh_life(self, result: dict | None = None) -> None:
+        self.sync_pet_life()
+        notable = result is not None and result.get("event") and result.get("event") not in {"ambient", "activity_progress"}
+        if notable:
+            self.last_life_result = result
+        panel = self.panels.get("life")
+        if panel is not None and panel.isVisible():
+            panel.refresh()
+            if notable:
+                panel.receive_result(result)
+        garden = self.panels.get("garden")
+        if garden is not None and garden.isVisible():
+            signature = garden_refresh_signature(self.state.data)
+            if signature != self._garden_sign:
+                self.refresh_visible_garden(garden, signature)
+        if self.tray is not None:
+            from life import activity_brief
+            self.tray.setToolTip("Sundot · " + activity_brief(self.state.life))
+        if self.menu.isVisible():
+            self.sync_menu()
+
+    def refresh_visible_garden(self, garden, signature: str) -> None:
+        # Preserve the selected tab and scroll positions while new discoveries
+        # replace only their collection cards. This method is purely visual.
+        bars = [(bar, bar.value()) for area in garden.findChildren(QScrollArea)
+                for bar in (area.verticalScrollBar(), area.horizontalScrollBar())]
+        garden.refresh()
+        self._garden_sign = signature
+
+        def restore_scroll():
+            if not garden.isVisible():
+                return
+            for bar, value in bars:
+                try:
+                    bar.setValue(min(value, bar.maximum()))
+                except RuntimeError:
+                    pass
+
+        restore_scroll()
+        QTimer.singleShot(0, restore_scroll)
+
+    def show_reaction(self, result: dict, *, action: str | None = None) -> None:
+        self.react(result.get("animation", "idle"), result.get("text", ""), action=action)
+        self.refresh_life(result)
+
+    def life_action(self, method: str, *args) -> dict:
+        # Fixed local actions only; no execution of arbitrary commands.
+        if method not in {"buy_food", "feed_food", "begin_activity", "cancel_activity",
+                          "buy_wearable", "equip_wearable", "buy_decor"}:
+            raise ValueError(method)
+        self.state.sync_sleeping(self.pet.is_sleeping())
+        result = getattr(self.state, method)(*args)
+        self.show_reaction(result, action="feed" if method == "feed_food" and result.get("ok") else None)
+        return result
+
+    def tick_life(self) -> None:
+        visible = self.pet.isVisible()
+        result = self.state.life_tick(online=visible)
+        self.refresh_life(result)
+        if visible and result is not None:
+            # A tiny visitor finishes its short visit before ordinary chatter.
+            # Actual food/activity events and direct clicks can still interrupt.
+            if result.get("event") != "ambient" or not self.pet.is_visitor_active():
+                self.pet.ambient_react(result.get("animation", "idle"), result.get("text", ""))
+            self.state.sync_sleeping(self.pet.is_sleeping())
+
+    def open_life_tab(self, index: int) -> None:
+        self.open_panel("life")
+        self.panels["life"].show_tab(index)
+
+    def perform_action(self, action: str) -> None:
+        # Idle transitions already convey the intended new pose. Other actions
+        # should see the rendered pose, including after hidden/ambient changes.
+        if action not in {"idle_sleep", "wake"}:
+            self.state.sync_sleeping(self.pet.is_sleeping())
+        self.show_reaction(self.state.interact(action), action=action)
+
+    def award(self, game: str, result: dict) -> None:
+        self.show_reaction(self.state.award_game(game, result))
+
+    def open_panel(self, key: str) -> None:
+        panel = self.panels.get(key)
+        if panel is None:
+            if key == "life":
+                from life import LifeWindow
+                panel = LifeWindow(self.state, self.assets, self.life_action, self.change_setting)
+                if self.last_life_result:
+                    panel.receive_result(self.last_life_result)
+            elif key == "garden":
+                from garden import GardenWindow
+                panel = GardenWindow(self.state, self.react, self.open_panel)
+                if hasattr(panel, "set_catch_available"):
+                    from importlib.util import find_spec
+                    panel.set_catch_available(find_spec("catchgame") is not None)
+                if hasattr(panel, "set_bouquet_available"):
+                    panel.set_bouquet_available(find_spec("bouquet") is not None)
+            elif key == "path":
+                from pathgame import PathGameWindow
+                panel = PathGameWindow(
+                    lambda result: self.award("path", result),
+                    history_path=self.data_root / "path_history.json",
+                )
+            elif key == "catch":
+                from catchgame import CatchGameWindow
+                panel = CatchGameWindow(
+                    lambda result: self.award("catch", result),
+                    history_path=self.data_root / "catch_history.json",
+                )
+            elif key == "bouquet":
+                from importlib.util import find_spec
+                if find_spec("bouquet") is None:
+                    return
+                from bouquet import BouquetWindow
+                panel = BouquetWindow(
+                    lambda result: self.award("bouquet", result),
+                    history_path=self.data_root / "bouquet_history.json",
+                )
+            else:
+                return
+            panel.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+            panel.setWindowIcon(self.icon)
+            self.panels[key] = panel
+        if key in {"garden", "life"}:
+            panel.refresh()
+            if key == "garden":
+                self._garden_sign = garden_refresh_signature(self.state.data)
+            if key == "life" and self.last_life_result:
+                panel.receive_result(self.last_life_result)
+        if panel.isMinimized():
+            panel.showNormal()
+        else:
+            panel.show()
+        # Panels only get focus if explicitly opened by the player.
+        panel.raise_()
+        panel.activateWindow()
+
+    def shutdown(self) -> None:
+        if self._stopping:
+            return
+        self._stopping = True
+        self.life_timer.stop()
+        try:
+            self.state.life_tick(online=False)
+            self.persist()
+        except OSError:
+            LOG.exception("Could not save on exit.")
+        for panel in list(self.panels.values()):
+            panel.close()
+        if self.tray is not None:
+            self.tray.hide()
+        self.menu.hide()
+        self.pet.close()
+
+
+def setup_logging(data_root: Path) -> None:
+    LOG.setLevel(logging.WARNING)
+    LOG.propagate = False
+    if not LOG.handlers:
+        handler = RotatingFileHandler(
+            data_root / "sundot.log", maxBytes=160_000, backupCount=1,
+            encoding="utf-8", delay=True,
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        LOG.addHandler(handler)
+
+    def report(kind, error, trace):
+        LOG.error("Unhandled application error", exc_info=(kind, error, trace))
+
+    sys.excepthook = report
+
+
+def smoke_test(app: QApplication, data_root: Path) -> int:
+    """Exercise the real entry point and all windows with an isolated save."""
+    setup_logging(data_root)
+    controller = SundotApp(app, data_root, use_tray=False)
+
+    def exercise():
+        try:
+            assert controller.pet.isVisible(), "the pet did not start"
+            assert not controller.panels, "a panel was opened without a request"
+            controller.perform_action("pat")
+            controller.perform_action("feed")
+            controller.change_setting("quiet", True)
+            controller.change_setting("size", 0.75)
+            controller.reset_position()
+            controller.toggle_pet()
+            assert not controller.pet.isVisible()
+            controller.toggle_pet()
+            assert controller.pet.isVisible()
+            from importlib.util import find_spec
+            panels = ("life", "garden", "path", "catch") + (("bouquet",) if find_spec("bouquet") is not None else ())
+            prior = controller.state.life["foods"]["cookie"]
+            assert controller.life_action("buy_food", "cookie", 1)["ok"]
+            assert controller.state.life["foods"]["cookie"] == prior + 1
+            assert controller.life_action("begin_activity", "read")["ok"]
+            assert controller.life_action("cancel_activity")["ok"]
+            assert controller.life_action("buy_wearable","leaf_pin")["ok"]
+            for key in panels:
+                controller.open_panel(key)
+                panel = controller.panels[key]
+                assert panel.isVisible(), f"{key} panel did not show"
+                panel.close()
+                assert controller.pet.isVisible(), "closing a panel hid the pet"
+            assert controller.persist(), "save failed"
+            from state import GameState
+            reloaded = GameState(data_root / "save.json")
+            assert reloaded.settings.get("quiet") is True, "quiet not persisted"
+            assert reloaded.settings.get("size") == 0.75, "size not persisted"
+            assert reloaded.settings.get("position") is not None, "position not persisted"
+            assert reloaded.life["equipped"] == "leaf_pin", "wearable not persisted"
+        except Exception:
+            LOG.exception("Smoke test failed.")
+            import traceback
+            if sys.stderr is not None:
+                traceback.print_exc()
+            app.exit(1)
+            return
+        if sys.stdout is not None:
+            print("Sundot smoke test passed.")
+        app.exit(0)
+
+    QTimer.singleShot(120, exercise)
+    return app.exec()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Sundot · 小小向日葵庭院")
+    parser.add_argument("--smoke-test", action="store_true", help=argparse.SUPPRESS)
+    options = parser.parse_args(argv)
+    app = QApplication([APP_NAME])
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName("Sundot · 小小向日葵庭院")
+    app.setQuitOnLastWindowClosed(False)
+    root = installation_root()
+    if options.smoke_test:
+        with TemporaryDirectory(prefix=".sundot-smoke-", dir=root) as path:
+            # Close the test logger before TemporaryDirectory cleans up on Windows.
+            try:
+                return smoke_test(app, Path(path))
+            finally:
+                for handler in LOG.handlers[:]:
+                    handler.close()
+                    LOG.removeHandler(handler)
+
+    data_root = persistent_data_root(root, bool(getattr(sys, "frozen", False)))
+    lock = None
+    legacy_lock = None
+    try:
+        data_root.mkdir(exist_ok=True)
+        lock = QLockFile(str(data_root / "sundot.lock"))
+        lock.setStaleLockTime(0)
+        if not lock.tryLock(0):
+            if lock.error() == QLockFile.LockError.LockFailedError:
+                QMessageBox.information(
+                    None, APP_NAME, "新版 Sundot 已经在桌面上啦。也可以在系统托盘里找到她。"
+                )
+                return 0
+            raise OSError("Could not create a local instance lock.")
+        setup_logging(data_root)
+        if data_root.name == "data_v2":
+            # Prevent the in-place older binary from running while V2 uses
+            # the migrated copy. Never copy its lock or rewrite its state.
+            legacy = data_root.parent / "data"
+            legacy.mkdir(exist_ok=True)
+            legacy_lock = QLockFile(str(legacy / "sundot.lock"))
+            legacy_lock.setStaleLockTime(0)
+            if not legacy_lock.tryLock(0):
+                if legacy_lock.error() == QLockFile.LockError.LockFailedError:
+                    QMessageBox.information(None, APP_NAME, "旧版 Sundot 正在运行。请先在旧版托盘菜单中退出，再打开新版。旧版存档不会被修改。")
+                    return 0
+                raise OSError("Could not safely lock the V1 data directory.")
+            migrate_legacy_save(legacy, data_root)
+        controller = SundotApp(app, data_root)
+        return app.exec()
+    except Exception:
+        LOG.exception("Could not start Sundot")
+        QMessageBox.critical(None, APP_NAME, f"Sundot 没能启动。若已生成日志，请查看：\n{data_root / 'sundot.log'}")
+        return 1
+    finally:
+        if legacy_lock is not None and legacy_lock.isLocked():
+            legacy_lock.unlock()
+        if lock is not None and lock.isLocked():
+            lock.unlock()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
