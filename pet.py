@@ -10,6 +10,7 @@ from typing import Callable
 from uuid import uuid4
 
 from social_interaction import SocialContext, SocialDirector
+from daily_life import CLIPS
 
 from desktop_ecology import (EpisodeDirector, NapRhythm, SPECS, V4_TRIPHASE,
                              WEATHER_RENDERERS, available_episodes, compose_episode,
@@ -357,6 +358,7 @@ class _Bubble(QWidget):
         text = " ".join(text.split()).strip()
         if not text or not self.pet.isVisible():
             return
+        self.pet._clear_hover()
         self._text = text[:139] + ("…" if len(text) > 139 else "")
         self.setAccessibleName(self._text)
         self._until = time.monotonic() + min(5.9, max(2.3, 1.4 + len(text) * 0.095))
@@ -417,6 +419,56 @@ class _Bubble(QWidget):
         p.setFont(self._font)
         p.drawText(box.adjusted(12, 6, -12, -7),
                    Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self._text)
+
+
+class _HoverStatus(QWidget):
+    """Small click-through state label, never a speech/action request."""
+    def __init__(self, pet):
+        super().__init__(pet, _WINDOW.Tool | _WINDOW.FramelessWindowHint |
+                         _WINDOW.WindowDoesNotAcceptFocus | _WINDOW.WindowTransparentForInput)
+        self.pet=pet
+        self.setAttribute(_ATTR.WA_TranslucentBackground)
+        self.setAttribute(_ATTR.WA_ShowWithoutActivating)
+        self.setAttribute(_ATTR.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._font=QFont("Microsoft YaHei UI")
+        self._font.setPixelSize(12)
+        self._text=""
+
+    def show_status(self,text):
+        if not text:
+            self.hide()
+            return
+        if text!=self._text or not self.isVisible():
+            self._text=text
+            self.setAccessibleName(text)
+            self.place()
+            self.show()
+            self.update()
+
+    def place(self):
+        screen=self.pet._get_screen(self.pet.frameGeometry().center())
+        if screen is None:
+            return
+        area=screen.availableGeometry()
+        width=min(area.width(),max(86,QFontMetrics(self._font).horizontalAdvance(self._text)+24))
+        height=27
+        x=min(max(self.pet.x()+self.pet.width()//2-width//2,area.left()),area.right()-width+1)
+        y=self.pet.y()-height-4
+        if y<area.top():
+            y=self.pet.y()+self.pet.height()+4
+        self.setGeometry(x,min(max(y,area.top()),area.bottom()-height+1),width,height)
+
+    def paintEvent(self,event):
+        p=QPainter(self)
+        p.setRenderHint(_AA)
+        box=QRectF(1,1,self.width()-2,self.height()-2)
+        p.setPen(QPen(_LINE,1.))
+        p.setBrush(_BG)
+        p.drawRoundedRect(box,9,9)
+        p.setFont(self._font)
+        p.setPen(_INK)
+        p.drawText(box.adjusted(9,0,-9,0),Qt.AlignmentFlag.AlignCenter,self._text)
 
 
 class _QuickButton(QAbstractButton):
@@ -683,7 +735,7 @@ class PetWindow(QWidget):
         self._top = True
         self._quiet = False
         self._user_activity = time.monotonic()
-        self._next_caper = self._user_activity + random.uniform(51, 80)
+        self._next_caper = self._user_activity + random.uniform(360,720)
         self._last_edge = -9999.0
         self._next_seated_glance = 0.0
         self._art = _Art(Path(assets_path))
@@ -791,6 +843,11 @@ class PetWindow(QWidget):
         self._spark_timer = QTimer(self, interval=42)
         self._spark_timer.timeout.connect(self._spark_tick)
         self._bubble = _Bubble(self)
+        self._hover_status = _HoverStatus(self)
+        self._hover_point = None
+        self._hover_seen = False
+        self._hover_timer = QTimer(self,singleShot=True)
+        self._hover_timer.timeout.connect(self._hover_timeout)
         self._quick = _QuickPanel(self)
         self._visitor_layer = _VisitorLayer(self)
         self._desk_prop = _DeskPropLayer(self, Path(assets_path))
@@ -1186,6 +1243,12 @@ class PetWindow(QWidget):
 
     def _emit_social_touch(self,action,zone,snapshot):
         event=self._social.decide_touch(zone,snapshot) if snapshot else None
+        if event is not None or snapshot is None or not snapshot.enabled:
+            self._cancel_visitor()
+            if self._social_stage!="emotion":
+                self._cancel_social("touch")
+            if self._episode_id is None and not self._social_read_resume:
+                self._episode_director.suppress()
         self._social_touch_event=(event,snapshot) if snapshot else None
         try:
             self._emit(action)
@@ -1222,6 +1285,16 @@ class PetWindow(QWidget):
         elif event.emotion in ("pleased","playful"):
             group="social_accept"
         frames=self._social_pose(group) if group else []
+        if self._episode_id is not None and event.preserve_scene:
+            # Only the held-book interruption has a real close/reopen
+            # sequence. Other busy scenes receive a local speech response.
+            if (group=="social_read_disturbed" and frames and self._episode_id=="read"
+                    and self._art.seat_groups.get(self._frame) in ("read","episode_read_hold")
+                    and self._social_read_resume):
+                self.cancel_episode(resume_read=True)
+            else:
+                self._social_line(event)
+                return True
         if (frames and group=="social_read_disturbed" and self._social_read_resume
                 and self._life_activity!="read"):
             # Actually close the interrupted book before the existing semantic
@@ -1245,6 +1318,86 @@ class PetWindow(QWidget):
     def _flags(self) -> Qt.WindowType:
         flags = _WINDOW.Tool | _WINDOW.FramelessWindowHint | _WINDOW.WindowDoesNotAcceptFocus
         return flags | _WINDOW.WindowStaysOnTopHint if self._top else flags
+
+    def _hover_text(self) -> str:
+        """Describe actual domain job or visible animation, not plans/mood guesses."""
+        group=self._art.seat_groups.get(self._frame,"")
+        if self._clip and (group=="eat" or group.startswith(("episode_snack_","episode_eat_"))):
+            return "正在吃东西"
+        if self._life_activity=="nap" or self.is_sleeping():
+            return "正在小睡"
+        if self._life_activity in ("read","garden","shop"):
+            return {"read":"正在读书","garden":"正在照料花草","shop":"正在花店帮忙"}[self._life_activity]
+        if self._visitor_layer.active():
+            return "正在看访客"
+        if self._social_stage in ("invite_enter","invite_wait"):
+            return "想邀请你玩"
+        if self._social_stage in ("manual_enter","play_enter","play_wait","round"):
+            return "正在玩毛线球" if self._social_toy=="ball" else "正在玩纸蝴蝶"
+        if self._social_stage=="end":
+            return "正在收拾玩具"
+        if self._wandering:
+            return "正在散步"
+        if self._episode_id in WEATHER_RENDERERS and self._episode_id in CLIPS:
+            return "正在"+CLIPS[self._episode_id].label
+        labels={"read":"正在读书","garden":"正在照料花草","play":"正在玩耍",
+                "stretch":"正在伸懒腰","groom":"正在整理发卡","tea":"正在喝茶",
+                "diary":"正在写日记","yawn":"打了个哈欠","blanket":"抱着小毯子",
+                "groom_tail":"正在整理尾巴","fold_paper":"正在折纸","mirror":"正在照镜子",
+                "roly_poly":"正在玩不倒翁","observe":"正在安静观察","cushion":"靠着软垫",
+                "shift_pose":"正在调整坐姿","read_funny":"正在看书","shopwrap":"正在包花束"}
+        if self._episode_id in labels:
+            return labels[self._episode_id]
+        if self._episode_id in CLIPS:
+            return "正在"+CLIPS[self._episode_id].label
+        if self._clip and group in labels:
+            return labels[group]
+        if self._life_hungry:
+            return "有点饿了"
+        return "坐着休息" if self._rest=="sitting" else "安静待着"
+
+    def _clear_hover(self):
+        if not hasattr(self,"_hover_timer"):
+            return
+        self._hover_timer.stop()
+        self._hover_status.hide()
+        self._hover_point=None
+        self._hover_seen=False
+
+    def _hover_valid(self):
+        return bool(self._hover_point is not None and self.isVisible() and
+                    self._press is None and not self._dragging and not self._scene_blocked and
+                    not self._quick.isVisible() and not self._bubble.isVisible() and
+                    self._zone(self._hover_point) not in (None,"social_toy","social_toy_moving"))
+
+    def _hover_update(self):
+        # No desktop cursor polling. A retained local event location is
+        # rechecked only on a real frame/state transition.
+        if not hasattr(self,"_hover_timer") or self._hover_point is None:
+            return
+        if not self._hover_valid():
+            self._clear_hover()
+        elif self._hover_status.isVisible():
+            self._hover_status.show_status(self._hover_text())
+
+    def _hover_track(self,point):
+        first=self._hover_point is None
+        self._hover_point=QPointF(point)
+        if not self._hover_valid():
+            self._clear_hover()
+        elif first and not self._hover_seen:
+            self._hover_timer.start(650)
+
+    def _hover_timeout(self):
+        if self._hover_status.isVisible():
+            self._hover_status.hide()
+            return
+        if self._hover_valid() and not self._hover_seen:
+            self._hover_seen=True
+            self._hover_status.show_status(self._hover_text())
+            self._hover_timer.start(3000)
+        else:
+            self._clear_hover()
 
     def apply_settings(self, settings: dict) -> None:
         """Apply size multiplier, quiet state and optional topmost preference."""
@@ -1273,6 +1426,8 @@ class PetWindow(QWidget):
         self._life_routine = bool(settings.get("life_routine", self._life_routine))
         old_wander, old_prop = self._life_wander, self._life_desk_prop
         self._life_wander = bool(settings.get("life_wander", self._life_wander))
+        if self._life_wander and not old_wander:
+            self._defer_wander(time.monotonic(), fresh=True)
         self._life_desk_prop = bool(settings.get("life_desk_prop", self._life_desk_prop))
         if self._prop_use_range is not None and (old_wander!=self._life_wander or old_prop!=self._life_desk_prop):
             self.cancel_episode()
@@ -1281,6 +1436,7 @@ class PetWindow(QWidget):
         geometry_changed = (round(_SIZE.width() * self._scale) != old_size.width() or
                             old_top != bool(settings.get("always_on_top", self._top)))
         if geometry_changed:
+            self._clear_hover()
             self._cancel_social("operation")
         if self._quiet or geometry_changed:
             self._cancel_visitor()
@@ -1291,7 +1447,7 @@ class PetWindow(QWidget):
         if self._quiet and (group in ("read","garden","shop") or group.startswith(("episode_shopwrap_","episode_read_funny_"))):
             self._leave_after_clip=None
             self._start_clip([])
-        if self._wandering and (self._quiet or not self._life_wander or geometry_changed):
+        if self._wandering and (self._quiet or not self._life_auto or not self._life_wander or geometry_changed):
             self._stop_wander(return_home=True)
         self._top = bool(settings.get("always_on_top", self._top))
         if old_top != self._top:
@@ -1469,10 +1625,12 @@ class PetWindow(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._user_activity = time.monotonic()
+        self._defer_wander(self._user_activity, fresh=True)
         self._idle_timer.start(3600)
         self._sync_desk_prop()
 
     def hideEvent(self, event) -> None:
+        self._clear_hover()
         self._cancel_social("hidden",reset_clip=False)
         self._social_touch_capture=None
         self._social_read_resume=False
@@ -1500,6 +1658,7 @@ class PetWindow(QWidget):
         super().hideEvent(event)
 
     def moveEvent(self, event) -> None:
+        self._clear_hover()
         if hasattr(self,"_visitor_layer"):
             self._cancel_visitor()
         if hasattr(self, "_bubble") and self._bubble.isVisible():
@@ -1538,6 +1697,7 @@ class PetWindow(QWidget):
 
     def show_quick_actions(self) -> None:
         """Explicit quick-action palette; callable from a tray/menu too."""
+        self._clear_hover()
         self._cancel_social("panel")
         self._social_touch_capture=None
         self._social_read_resume=False
@@ -1570,7 +1730,10 @@ class PetWindow(QWidget):
                 self.cancel_episode()
                 self._episode_director.suppress()
             self._life_routine = routine
+            old_wander=self._life_wander
             self._life_wander = bool(settings.get("life_wander", self._life_wander))
+            if self._life_wander and not old_wander:
+                self._defer_wander(time.monotonic(),fresh=True)
             self._life_frequency = str(settings.get("life_frequency",self._life_frequency))
             self._apply_visitor_settings(settings)
         act=life.get("activity")
@@ -1610,8 +1773,9 @@ class PetWindow(QWidget):
                 self._return_to_rest()
             else:
                 self.update()
-        if self._wandering and (not self._life_wander or activity):
-            self._stop_wander()
+        if self._wandering and (not self._life_wander or not self._life_auto or activity or hungry):
+            self._stop_wander(return_home=True)
+        self._hover_update()
         if not self._life_auto:
             self.cancel_episode()
             self._episode_director.suppress()
@@ -1715,7 +1879,8 @@ class PetWindow(QWidget):
 
     def _visitor_allowed(self) -> bool:
         if not (self._life_visitors and self.isVisible() and
-                not self._quiet and not self._life_activity and not self._life_hungry and
+                not self._quiet and not self.social_is_active() and self._episode_id is None and
+                not self._life_activity and not self._life_hungry and
                 not self.is_sleeping() and not self._dragging and self._press is None and
                 not self._clip and not self._wandering and not self._bubble.isVisible() and
                 not self._quick.isVisible() and self._ambient_pending is None and
@@ -1732,7 +1897,8 @@ class PetWindow(QWidget):
 
     def _visit_pose(self, side: int, elapsed: float, duration: float) -> None:
         """Face, greet, watch, then see the guest off using registered drawings."""
-        if not self.isVisible() or self._clip or self._dragging or self._press is not None:
+        if (not self.isVisible() or self.social_is_active() or self._clip or
+                self._dragging or self._press is not None):
             return
         phase = visitor_phase(elapsed, duration)
         frames = self._art.seat_clips.get("episode_visitor_left" if side < 0 else "episode_visitor_right", ())
@@ -1749,6 +1915,7 @@ class PetWindow(QWidget):
         if self._visitor_pose_phase != phase or self._frame != key:
             self._visitor_pose_phase = phase
             self._frame = key
+            self._hover_update()
             self.update()
 
     def _end_visit_pose(self, *, finished=False, species="") -> None:
@@ -1766,7 +1933,7 @@ class PetWindow(QWidget):
                     self._on_journal("visitor",species,receipt)
             now = time.monotonic()
             self._settling_until = max(self._settling_until, now + 10.)
-            self._next_caper = max(self._next_caper, now + 25.)
+            self._defer_wander(now,minimum=30.)
             self._nap_not_before = max(self._nap_not_before, now + 10.)
             self._episode_director.defer_until(now + 10.)
 
@@ -1794,6 +1961,8 @@ class PetWindow(QWidget):
     def set_scene_blocked(self, blocked: bool, *, preserve_invite=False) -> None:
         """Only the explicit pet menu can answer the shown invitation."""
         blocked = bool(blocked)
+        if blocked:
+            self._clear_hover()
         preserve=bool(blocked and preserve_invite and self.social_menu_session())
         previously_menu=self._social_menu_open
         self._social_menu_open=preserve
@@ -1810,7 +1979,7 @@ class PetWindow(QWidget):
         if blocked:
             self.cancel_episode()
             self._cancel_visitor()
-            self._stop_wander()
+            self._stop_wander(return_home=True)
             self._episode_director.suppress()
         elif self._ambient_events or self._ambient_pending is not None:
             self._ambient_timer.start(100)
@@ -1888,11 +2057,12 @@ class PetWindow(QWidget):
         sizes=[self._art.images[key].size() for phase in phases for key,_,_ in phase]
         return bool(sizes and all(size==sizes[0] for size in sizes))
 
-    def cancel_episode(self, *, resume_read: bool = False) -> None:
+    def cancel_episode(self, *, resume_read: bool = False, return_home: bool = True) -> None:
         if self._episode_id is None:
             return
         if self._episode_id in WEATHER_RENDERERS:
             self._dismiss_weather_line()
+        was_route=self._scene_positions is not None
         reading = self._episode_id == "read" and self._art.seat_groups.get(self._frame) in ("read","episode_read_hold")
         self._episode_director.cancel(allow_read_resume=bool(resume_read and reading))
         self._episode_id = None
@@ -1900,13 +2070,17 @@ class PetWindow(QWidget):
         self._rest = "sitting"
         self._glance = None
         self._start_clip([])
+        if was_route and return_home:
+            self.move(self._bounded(self._home_anchor))
 
     def ambient_react(self, animation: str = "idle", text: str = "", *, meaningful: bool = False,
                       receipt: dict | None = None) -> None:
         """True life events outrank purely visual vignettes, never repeat rewards."""
         if not self.isVisible():
             return
-        if not meaningful and (self.social_is_active() or self._episode_id is not None or self._visitor_layer.active()):
+        if not meaningful and (not self._life_auto or self._quiet or self._life_activity or
+                self._life_hungry or self.is_sleeping() or self.social_is_active() or
+                self._episode_id is not None or self._visitor_layer.active() or self._wandering):
             return
         meta = dict(receipt or {})
         receipt_id=meta.get("receipt_id")
@@ -1937,6 +2111,12 @@ class PetWindow(QWidget):
         pending = self._ambient_events[0] if queued else self._ambient_pending
         if pending is None:
             return
+        if not queued and (not self._life_auto or self._quiet or self._life_activity or
+                self._life_hungry or self.is_sleeping() or self.social_is_active() or
+                self._episode_id is not None or self._visitor_layer.active() or self._wandering or
+                now<self._settling_until or self._scene_blocked):
+            self._ambient_pending=None
+            return
         animation, text, _ = pending[:3]
         metadata = pending[3] if len(pending)>3 else {}
         if (self._press is not None or self._dragging or self._quick.isVisible()
@@ -1952,10 +2132,12 @@ class PetWindow(QWidget):
         if self._ambient_events:
             self._ambient_timer.start(800)
         self.cancel_episode()
-        self._stop_wander()
+        self._stop_wander(return_home=True)
         self._leave_after_clip=None
         raw=animation.strip().lower()
         name=_ALIASES.get(raw,raw)
+        if queued and name=="feed" and self._life_activity=="nap":
+            return
         was_sleeping=self.is_sleeping()
         if was_sleeping and name != "sleep" and self._life_activity != "nap":
             self._schedule_awake(now)
@@ -2069,9 +2251,24 @@ class PetWindow(QWidget):
         else:
             self._start_clip([])
 
+    def _defer_wander(self, now, *, fresh=False, minimum=None):
+        # Independent of frequent idle/blink ticks. A direct interaction or
+        # scene completion must never shorten an already scheduled quiet gap.
+        bounds=(240,420) if self._life_frequency=="lively" else (720,1200) if self._life_frequency=="quiet" else (360,720)
+        due=now+(random.uniform(*bounds) if minimum is None else minimum)
+        self._next_caper=due if fresh else max(self._next_caper,due)
+
+    def _wander_eligible(self,now):
+        return bool(self._life_wander and self.can_idle_comment() and
+                    self._episode_id is None and self._episode_director._active_plan is None and
+                    self._glance is None and self._hover_point is None and
+                    now-self._user_activity>=45. and now>=self._next_caper and
+                    not (self._life_routine and self._daily is not None and self._daily.should_rest()))
+
     def _start_wander(self) -> bool:
         """Opt-in, short out-and-back stroll around the last manual anchor."""
-        if self._quiet or not self._life_wander or self._life_activity or self._scene_blocked:
+        now=time.monotonic()
+        if not self._wander_eligible(now):
             return False
         screen = self._get_screen(self._home_anchor + QPoint(self.width()//2, self.height()//2))
         if screen is None:
@@ -2089,26 +2286,20 @@ class PetWindow(QWidget):
             poses = self._art.seat_clips
             left = poses.get("episode_walk_left", ())
             right = poses.get("episode_walk_right", ())
-            # Routes always use a matching pair of authored directions. Older
-            # or incomplete packs stay on the original standing atlas.
-            new_walk = (len(left) >= 4 and len(right) >= 4
-                        and self._art.images[left[0][0]].size() == self._art.images[right[0][0]].size()
-                        and self._art.images[left[0][0]].size() in (QSize(480,540), QSize(480,640)))
-            enter, leave = (), ()
-            if new_walk:
-                out = poses["episode_walk_right" if facing > 0 else "episode_walk_left"]
-                back = poses["episode_walk_right" if return_facing > 0 else "episode_walk_left"]
-                # Both transitions must be available before using either.
-                stand, sit = poses.get("episode_stand", ()), poses.get("episode_sit", ())
-                if (stand and sit and self._art.images[stand[0][0]].size()
-                        == self._art.images[sit[0][0]].size() == self._art.images[out[0][0]].size()):
-                    enter = stand if self._rest == "sitting" else ()
-                    leave = sit
-            else:
-                out = self._art.clips["run_r" if facing > 0 else "run_l"]
-                back = self._art.clips["run_r" if return_facing > 0 else "run_l"]
-            if not out or not back:
+            # Missing authored walking or seated transitions are never a
+            # reason to use the legacy, fast running atlas.
+            stand,sit=poses.get("episode_stand",()),poses.get("episode_sit",())
+            strips=(left,right,stand,sit)
+            if not all(len(strip)>=4 for strip in strips):
                 return False
+            sizes={(self._art.images[f].width(),self._art.images[f].height()) for strip in strips for f,_,_ in strip}
+            if len(sizes)!=1 or next(iter(sizes)) not in ((480,540),(480,640)):
+                return False
+            out=right if facing>0 else left
+            back=right if return_facing>0 else left
+            enter=stand if self._rest=="sitting" else ()
+            leave=sit
+            self._defer_wander(now)
             self._wander_start, self._wander_target = QPoint(start), target
             self._wander_home, self._wander_screen = home, screen
             self._wander_enter_len, self._wander_out_len = len(enter), len(out)
@@ -2156,6 +2347,7 @@ class PetWindow(QWidget):
             self._frame = self._glance
         else:
             self._frame = self._art.home
+        self._hover_update()
         self.update()
 
     def _start_clip(self, sequence, repeat: bool = False, *, episode_id: str | None = None,
@@ -2208,6 +2400,7 @@ class PetWindow(QWidget):
             pos = a + QPoint(round((b.x()-a.x())*t), round((b.y()-a.y())*t))
             self.move(self._bounded(pos,self._wander_screen))
         self._sync_desk_prop()
+        self._hover_update()
         self.update()
         if self._weather_line_pending is not None and self._clip_index==len(self._clip)-1:
             self._maybe_weather_line()
@@ -2244,7 +2437,7 @@ class PetWindow(QWidget):
                     self._on_journal("behavior",finished_episode,self._episode_journal_id)
                 self._episode_journal_id=None
                 self._settling_until = max(self._settling_until, now + 12.)
-                self._next_caper = max(self._next_caper, now + 35.)
+                self._defer_wander(now,minimum=35.)
                 self._nap_not_before = max(self._nap_not_before, now + 15.)
             if self._leave_after_clip:
                 self._rest = self._leave_after_clip
@@ -2267,7 +2460,9 @@ class PetWindow(QWidget):
             return True
         # This is only a gentle decision in an eligible quiet moment, not a
         # countdown that forces naps; the director's duration uses local hour.
-        if (not self._life_auto or self._quiet or self._life_activity
+        if (not self._life_auto or self._quiet or self._life_activity or self._life_hungry
+                or self._ambient_pending is not None or self._ambient_events or self.social_is_active()
+                or self._episode_id is not None or self._visitor_layer.active() or self._wandering
                 or elapsed < 122 or now < self._direct_until or now < self._settling_until):
             return False
         choose, self._nap_not_before = self._nap_rhythm.natural_choice(
@@ -2312,7 +2507,7 @@ class PetWindow(QWidget):
         if not self._ambient_callback:
             self._user_activity = now
             self._direct_until = now + 1.5
-            self._next_caper = now + random.uniform(57, 100)
+            self._defer_wander(now,minimum=45.)
         if name in ("sleep", "sitting"):
             if name == "sleep":
                 new_nap=self._begin_nap(now)
@@ -2379,7 +2574,7 @@ class PetWindow(QWidget):
                 self._idle_timer.start(1200)
                 return
         if (self._press is not None or self._clip or self._bubble.isVisible() or self._quick.isVisible()
-                or self._scene_blocked or self._ambient_events):
+                or self._scene_blocked or self._ambient_events or self._ambient_pending is not None):
             self._social_tick(allow_offer=False)
             self._idle_timer.start(1300)
             return
@@ -2399,17 +2594,19 @@ class PetWindow(QWidget):
             self._idle_timer.start(950)
             return
         elif self.is_sleeping():
-            if not self._quiet and self._life_activity!="nap" and now >= self._nap_until:
+            if self._life_activity!="nap" and now >= self._nap_until:
                 # No speech/action callback here: an automatic wake is just a
                 # change in how she is resting, not an event to reward.
                 self._rest = "sitting"
                 self._glance = None
                 self._user_activity = now
                 self._schedule_awake(now)
-                self._next_caper = now + random.uniform(67, 104)
+                self._defer_wander(now,minimum=60.)
                 self._leave_after_clip = None
                 curious = _SEATED["curious"]
-                if self._nap_exit():
+                if self._quiet:
+                    self._return_to_rest()
+                elif self._nap_exit():
                     self._start_clip(self._nap_exit())
                 elif self._art.seat_clips.get("wake"):
                     self._start_clip(self._art.seat_clips["wake"])
@@ -2435,26 +2632,9 @@ class PetWindow(QWidget):
             self._rest = "sitting"
             self._glance = None
             self._return_to_rest()
-        elif (elapsed > 15 and now >= self._next_caper and now >= self._settling_until
-              and not self._quiet and not self._life_activity and self._glance is None
-              and not (self._life_routine and self._daily is not None and self._daily.should_rest())):
-            gap = (65,145) if self._life_frequency=="lively" else (225,400) if self._life_frequency=="quiet" else (115,275)
-            self._next_caper = now + random.uniform(*gap)
-            if self._start_wander():
-                self._idle_timer.start(2700)
-                return
-            if self._life_activity:
-                self._idle_timer.start(3600)
-                return
-            self._leave_after_clip = self._rest
-            self._rest = "standing"
-            sign = -1 if random.random() < 0.58 else 1
-            out = self._art.clips["run_r" if sign > 0 else "run_l"]
-            back = self._art.clips["run_l" if sign > 0 else "run_r"]
-            self._start_clip(
-                [(f, d, sign * 17 * (i + 1) / max(1, len(out))) for i, (f, d, _) in enumerate(out)]
-                + [(f, d, sign * 17 * (1 - (i + 1) / max(1, len(back)))) for i, (f, d, _) in enumerate(back)]
-            )
+        elif self._wander_eligible(now) and self._start_wander():
+            self._idle_timer.start(2700)
+            return
         elif self._rest == "sitting" and self._glance is None:
             action=self._life_activity or ("hungry" if self._life_hungry else "idle")
             if self._life_activity:
@@ -2517,7 +2697,12 @@ class PetWindow(QWidget):
         return "pat" if by < .66 else "play"
 
     def _look(self, point: QPointF) -> None:
-        if self.social_is_active() or self._clip or self._visitor_layer.active():
+        now=time.monotonic()
+        if (self.social_is_active() or self._clip or self._visitor_layer.active() or
+                self._life_activity or self._life_hungry or self._episode_id is not None or
+                self._wandering or self._scene_blocked or self._ambient_pending is not None or
+                self._ambient_events or now<self._direct_until or now<self._settling_until or
+                self._bubble.isVisible() or self._quick.isVisible()):
             return
         if self._rest == "sitting" and not self._quiet:
             now = time.monotonic()
@@ -2547,6 +2732,7 @@ class PetWindow(QWidget):
             self._return_to_rest()
 
     def leaveEvent(self, event) -> None:
+        self._clear_hover()
         if not self._dragging:
             self.unsetCursor()
             self._glance = None
@@ -2555,6 +2741,7 @@ class PetWindow(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:
+        self._clear_hover()
         zone = self._zone(event.position())
         if zone is None:
             event.ignore()
@@ -2582,13 +2769,11 @@ class PetWindow(QWidget):
             group=self._art.seat_groups.get(self._frame,"")
             self._social_read_resume=(self._episode_id=="read" and group in ("read","episode_read_hold")
                                       and self._life_social)
-            if self._social_stage!="emotion":
-                self._cancel_social("touch")
-        elif not (button==_MOUSE.RightButton and self.social_menu_session()):
-            self._cancel_social("operation")
-        self._cancel_visitor()
-        self.cancel_episode(resume_read=self._social_read_resume)
-        if not self._social_read_resume:
+        else:
+            if not (button==_MOUSE.RightButton and self.social_menu_session()):
+                self._cancel_social("operation")
+            self._cancel_visitor()
+            self.cancel_episode()
             self._episode_director.suppress()
         if button == _MOUSE.LeftButton:
             self._stop_wander()
@@ -2634,6 +2819,8 @@ class PetWindow(QWidget):
                     self._cancel_social("drag")
                     self._social_touch_capture=None
                     self._social_read_resume=False
+                    self._cancel_visitor()
+                    self.cancel_episode(return_home=False)
                     self._episode_director.suppress()
                     self._hold_timer.stop()
                     self._hold_triggered = False
@@ -2643,14 +2830,13 @@ class PetWindow(QWidget):
                     self._glance = None
                     self._dragging = True
                     self._sync_desk_prop()
-                    # The grab pose follows pointer movement, not desktop-wide input.
-                    self._drag_facing = -1 if delta.x() < 0 else 1
-                    self._start_clip(self._art.clips["run_l" if self._drag_facing < 0 else "run_r"], repeat=True)
-                dx = g.x() - self._last_drag_global.x()
-                facing = -1 if dx < -3 else 1 if dx > 3 else self._drag_facing
-                if facing != self._drag_facing:
-                    self._drag_facing = facing
-                    self._start_clip(self._art.clips["run_l" if facing < 0 else "run_r"], repeat=True)
+                    # Picking her up moves her, not orders her to run.
+                    self._leave_after_clip=None
+                    if self._life_activity=="nap":
+                        self._rest="sleep"
+                    elif self._life_activity in ("read","garden","shop"):
+                        self._rest="sitting"
+                    self._start_clip([])
                 self._last_drag_global = g
                 self._drag_screen = self._get_screen(g)
                 self.move(self._bounded(self._start_pos + delta, self._drag_screen))
@@ -2658,8 +2844,13 @@ class PetWindow(QWidget):
                 return
         if self._zone(event.position()) is not None:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
-            self._look(event.position())
+            if not event.buttons():
+                self._hover_track(event.position())
+                self._look(event.position())
+            else:
+                self._clear_hover()
         else:
+            self._clear_hover()
             self.unsetCursor()
         event.ignore()
 
@@ -2682,6 +2873,7 @@ class PetWindow(QWidget):
             return
         snapshot=self._social_touch_capture
         self._social_touch_capture=None
+        press_point=QPoint(self._press)
         held = self._hold_triggered
         self._hold_timer.stop()
         self._hold_triggered = False
@@ -2693,19 +2885,26 @@ class PetWindow(QWidget):
             self._episode_director.suppress()
             event.accept()
             return
+        if not dragging and (
+                (event.globalPosition().toPoint()-press_point).manhattanLength()>=max(6,QApplication.startDragDistance())
+                or self._zone(event.position()) in (None,"social_toy","social_toy_moving")):
+            self._social_read_resume=False
+            event.ignore()
+            return
         if dragging:
             self.unsetCursor()
             was_asleep = self._rest == "sleep"
-            self._rest = "standing"
+            arranged_nap=self._life_activity=="nap"
+            self._rest = "sleep" if arranged_nap else "sitting" if self._life_activity else "standing"
             self._leave_after_clip = None
             self._start_clip([])
             self._home_anchor = QPoint(self.pos())
             self._sync_desk_prop()
             self._on_position(self.x(), self.y())
-            if was_asleep:
+            if was_asleep and not arranged_nap:
                 self._emit("wake")
             screen = self._drag_screen
-            if screen is not None:
+            if screen is not None and not self._life_activity:
                 r = screen.availableGeometry()
                 at_edge = min(abs(self.x() + 25 * self._scale - r.left()),
                               abs(self.x() + self.width() - 25 * self._scale - (r.right() + 1)),
@@ -2746,6 +2945,10 @@ class PetWindow(QWidget):
             self._press = None
             self._dragging = False
             self.unsetCursor()
+            if self._life_activity=="nap":
+                self._rest="sleep"
+            elif self._life_activity in ("read","garden","shop"):
+                self._rest="sitting"
             self._start_clip([])
             self._home_anchor = QPoint(self.pos())
             self._sync_desk_prop()
