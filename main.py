@@ -8,6 +8,8 @@ import logging
 import math
 import os
 import shutil
+from collections import deque
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import sys
@@ -20,6 +22,20 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QScrollArea, QSy
 
 APP_NAME = "Sundot"
 LOG = logging.getLogger(APP_NAME)
+
+# Context shared with the optional chat is a tiny, typed game-only snapshot.
+# Keep the boundaries explicit here as well as in chat_service.public_context.
+_CHAT_PHASES = frozenset(("dawn","morning","noon","afternoon","dusk","evening","night"))
+_CHAT_ACTIVITIES = frozenset(("read","garden","nap","shop"))
+_CHAT_FOODS = ("cookie","seed","cake")
+_CHAT_IDLE_BEHAVIORS = frozenset((
+    "blanket","cushion","diary","fold_paper","garden","groom","groom_tail",
+    "mirror","observe","play","read","roly_poly","shift_pose","stretch","tea","yawn",
+))
+_CHAT_FLOWERS = frozenset(("sunflower","daisy","violet","poppy","bluebell","moonflower"))
+_CHAT_VISITORS = frozenset(("sparrow","bee","ladybug","butterfly","moth","frog"))
+_CHAT_HABITS = ("read","garden","play","rest")
+_CHAT_RECENT_SECONDS = 6 * 60 * 60
 
 MENU_STYLE = """
 QMenu {
@@ -65,7 +81,7 @@ def persistent_data_root(install: Path, frozen: bool) -> Path:
     install = Path(install)
     if not frozen:
         return install / "data_v2"
-    if install.name.casefold() == "sundot" and install.parent.name.casefold() in {"dist", "dist_v2", "dist_v2_1", "dist_v3", "dist_v4"}:
+    if install.name.casefold() == "sundot" and install.parent.name.casefold() in {"dist", "dist_v2", "dist_v2_1", "dist_v3", "dist_v4", "dist_v4_1"}:
         project = install.parent.parent
         if (project / "main.py").is_file() and (project / "build.cmd").is_file():
             return project / "data_v2"
@@ -174,6 +190,10 @@ class SundotApp:
         # Historical progress is a baseline, not a current encounter. Do not
         # create new memories for events that happened during a closed session.
         self._observed_flowers = set(self.state.desktop_context().get("flower_discovered",()))
+        # Recent *observed* successful activity receipts only, in this session.
+        # Not a duplicate game log, not persisted, never includes raw time/ID
+        # in the outbound snapshot. Flowers/visitors use the existing memories.
+        self._chat_recent_activities = deque(maxlen=3)
         self._weather_controller = None
         self._weather_transition = None
         self._weather_transition_seen = []
@@ -475,20 +495,166 @@ class SundotApp:
         return self.pet.consider_episode(self.desktop_context(),
                      {"event":"ambient","animation":renderer,"weather_transition":True})
 
+    def _chat_current_behavior(self, activity) -> str | None:
+        """Return one currently rendered, actually active game behavior."""
+        pet=self.pet
+        if not pet.isVisible():
+            return None
+        # Do NOT expose any weather-renderer ID through share_state; that
+        # would reveal weather even when the independent toggle is disabled.
+        episode=pet._episode_id
+        if isinstance(episode,str) and episode.startswith("weather_"):
+            return None
+        if pet._clip and episode in _CHAT_IDLE_BEHAVIORS:
+            return episode
+        visitor=pet._visitor_layer
+        if visitor.active() and visitor.species in _CHAT_VISITORS:
+            return "visitor"
+        if pet.is_sleeping():
+            return "nap"
+        if pet._wandering and pet._clip:
+            return "wander"
+        if not pet._clip:
+            return None
+        group=pet._art.seat_groups.get(pet._frame,"")
+        if activity=="read" and group in {
+            "episode_read_funny_enter","episode_read_funny_hold","episode_read_funny_exit",
+        }:
+            return "read_funny"
+        if activity=="shop" and group in {
+            "episode_shopwrap_enter","episode_shopwrap_hold","episode_shopwrap_exit",
+        }:
+            return "shopwrap"
+        food_groups={
+            "episode_snack_enter","episode_snack_exit",
+            "episode_eat_seed_enter","episode_eat_seed_hold","episode_eat_seed_exit",
+            "episode_eat_cake_enter","episode_eat_cake_hold","episode_eat_cake_exit",
+        }
+        if group in food_groups:
+            return "food_eat"
+        if group=="eat" and any(pet._art.seat_groups.get(frame,"") in food_groups
+                                for frame,_,_ in pet._clip):
+            # The cookie's existing chew strip is shared by its actual
+            # receipt-driven take/put-away scene, not an invented snack.
+            return "food_eat"
+        return None
+
+    def _chat_garden(self) -> dict:
+        """Read only live plant kind/stage; never read or copy player's names."""
+        from garden_ecology import stage as ecology_stage
+        has_flower=has_bloom=False
+        sunflower_stage=None
+        for pot in self.state.pots:
+            if not isinstance(pot,dict):
+                continue
+            kind,stage=pot.get("kind"),pot.get("stage")
+            if not isinstance(kind,str) or kind not in _CHAT_FLOWERS or type(stage) is not int or not 0<=stage<=3:
+                continue
+            has_flower=True
+            has_bloom=has_bloom or stage==3
+            if kind=="sunflower":
+                sunflower_stage=max(sunflower_stage if sunflower_stage is not None else 0,stage)
+        for cell in self.state.data["ecology"].get("cells",()):
+            if not isinstance(cell,dict) or cell.get("type")!="flower":
+                continue
+            kind,progress=cell.get("item"),cell.get("progress")
+            if (not isinstance(kind,str) or kind not in _CHAT_FLOWERS or type(progress) not in (int,float)
+                    or not 0<=progress<=100):
+                continue
+            stage=ecology_stage(cell)
+            has_flower=True
+            has_bloom=has_bloom or stage==3
+            if kind=="sunflower":
+                sunflower_stage=max(sunflower_stage if sunflower_stage is not None else 0,stage)
+        result={"has_flower":has_flower,"has_bloom":has_bloom}
+        if sunflower_stage is not None:
+            result["sunflower_stage"]=sunflower_stage
+        return result
+
+    def _chat_recent_events(self, now: datetime) -> list[dict]:
+        """At most three typed events within six hours; strip dates and names."""
+        ecology=self.state.data["ecology"]
+        # Confirm flower/visitor memories are backed by actual game discoveries.
+        known_flowers=set(self.state.data["blooms"]) | set(ecology.get("grown",()))
+        known_visitors=set(ecology.get("visitors",{}))
+        candidates=[]
+        for row in self.daily.recent_memories():
+            kind,value=row.get("kind"),row.get("value")
+            if not isinstance(value,str):
+                continue
+            if kind=="flower":
+                valid=value in _CHAT_FLOWERS and value in known_flowers
+            elif kind=="visitor":
+                valid=value in _CHAT_VISITORS and value in known_visitors
+            else:
+                continue
+            if not valid:
+                continue
+            try:
+                age=(now-datetime.fromisoformat(row.get("at",""))).total_seconds()
+            except (TypeError,ValueError,OverflowError):
+                continue
+            if 0<=age<=_CHAT_RECENT_SECONDS:
+                candidates.append((age,kind,value))
+        mono=time.monotonic()
+        for activity,recorded,_receipt in self._chat_recent_activities:
+            age=mono-recorded
+            if activity in _CHAT_ACTIVITIES and 0<=age<=_CHAT_RECENT_SECONDS:
+                candidates.append((age,"activity",activity))
+        result=[]
+        seen=set()
+        for _age,kind,value in sorted(candidates):
+            if (kind,value) in seen:
+                continue
+            seen.add((kind,value))
+            result.append({"kind":kind,"id":value})
+            if len(result)>=3:
+                break
+        return result
+
     def chat_context(self) -> dict:
-        # Public, bounded game facts only. The ChatPanel independently asks
-        # whether the user shares these, never passes city or private files.
+        # The ChatPanel applies independent state/weather consent plus a second
+        # allowlist. This provider reads no other app, file, city or raw save.
         life=self.state.life
         job=life.get("activity")
-        context={"fullness":life.get("fullness",0.),
-                 "activity":job.get("id") if isinstance(job,dict) else None,
-                 "foods":{k:life.get("foods",{}).get(k,0) for k in ("cookie","seed","cake")}}
-        view=self.weather_snapshot()
-        if view.get("freshness")=="fresh":
-            kind={"partly_cloudy":"cloudy","thunder":"thunderstorm"}.get(view.get("kind"),view.get("kind"))
-            if kind in ("clear","cloudy","overcast","fog","drizzle","rain","snow","thunderstorm"):
-                context["weather"]={"fresh":True,"condition":kind,"temperature":view.get("temperature_c"),
-                                    "wind":view.get("wind_kmh")}
+        activity=job.get("id") if isinstance(job,dict) else None
+        activity=activity if isinstance(activity,str) and activity in _CHAT_ACTIVITIES else None
+        stock=life.get("foods",{})
+        foods={k:stock[k] for k in _CHAT_FOODS if type(stock.get(k)) is int and 0<=stock[k]<=99}
+        context={"activity":activity,"foods":foods,"garden":self._chat_garden()}
+        fullness=life.get("fullness")
+        if type(fullness) in (int,float) and 0<=fullness<=100:
+            context["fullness"]=fullness
+        now=self.daily.wall()
+        day_phase=self.daily.phase(now)
+        if day_phase in _CHAT_PHASES:
+            context["day_phase"]=day_phase
+        behavior=self._chat_current_behavior(activity)
+        if behavior is not None:
+            context["current_behavior"]=behavior
+        events=self._chat_recent_events(now)
+        if events:
+            context["recent_game_events"]=events
+        if self.state.settings.get("life_routine",True):
+            habits=self.daily.habits(now)
+            ranked=sorted(((habits.get(key,0.),key) for key in _CHAT_HABITS),reverse=True)
+            # At least three valid habit increments (0.5 each), with a clear
+            # lead. Do not call a single click a preference or export scores.
+            if ranked[0][0]>=1.25 and ranked[0][0]-ranked[1][0]>=.25:
+                context["habit"]=ranked[0][1]
+        if self._weather_controller is not None and self._weather_controller.enabled:
+            view=self.weather_snapshot()
+            if view.get("freshness")=="fresh":
+                kind={"partly_cloudy":"cloudy","thunder":"thunderstorm"}.get(view.get("kind"),view.get("kind"))
+                if kind in ("clear","cloudy","overcast","fog","drizzle","rain","snow","thunderstorm"):
+                    weather={"fresh":True,"condition":kind}
+                    for source,target,minimum,maximum in (
+                        ("temperature_c","temperature",-100,100),("wind_kmh","wind",0,500),
+                    ):
+                        value=view.get(source)
+                        if type(value) in (int,float) and minimum<=value<=maximum:
+                            weather[target]=value
+                    context["weather"]=weather
         return context
 
     def chat_action(self, action: str, args: dict) -> dict:
@@ -518,9 +684,18 @@ class SundotApp:
             self.daily.reset_habits()
         elif method=="clear_memories":
             self.daily.clear_memories()
+            self._chat_recent_activities.clear()
 
     def _record_receipt(self,result:dict | None) -> None:
-        if not (result and self.pet.isVisible() and self.state.settings.get("life_routine",True)):
+        if not (result and self.pet.isVisible()):
+            return
+        if result.get("event")=="activity_complete" and result.get("ok") is True:
+            activity,receipt=result.get("activity_id"),result.get("receipt_id")
+            if (isinstance(activity,str) and activity in _CHAT_ACTIVITIES
+                    and isinstance(receipt,str) and receipt
+                    and not any(item[2]==receipt for item in self._chat_recent_activities)):
+                self._chat_recent_activities.append((activity,time.monotonic(),receipt))
+        if not self.state.settings.get("life_routine",True):
             return
         if result.get("event") in {"feed","food_free","auto_eat"} and result.get("ok") and result.get("food_id"):
             self.daily.record_fact("food",result["food_id"],event_id=result.get("receipt_id"))
@@ -692,7 +867,8 @@ class SundotApp:
                 panel=WeatherPanel(self._weather_controller)
             elif key == "chat":
                 from chat_panel import ChatPanel
-                panel=ChatPanel(context_provider=self.chat_context,action_handler=self.chat_action)
+                panel=ChatPanel(context_provider=self.chat_context,action_handler=self.chat_action,
+                                data_root=self.data_root)
             elif key == "path":
                 from pathgame import PathGameWindow
                 panel = PathGameWindow(
@@ -798,7 +974,7 @@ def smoke_test(app: QApplication, data_root: Path) -> int:
             controller.toggle_pet()
             assert controller.pet.isVisible()
             from importlib.util import find_spec
-            panels = ("life", "garden", "path", "catch") + (("bouquet",) if find_spec("bouquet") is not None else ())
+            panels = ("life", "garden", "path", "catch", "chat") + (("bouquet",) if find_spec("bouquet") is not None else ())
             prior = controller.state.life["foods"]["cookie"]
             assert controller.life_action("buy_food", "cookie", 1)["ok"]
             assert controller.state.life["foods"]["cookie"] == prior + 1
@@ -809,6 +985,18 @@ def smoke_test(app: QApplication, data_root: Path) -> int:
                 controller.open_panel(key)
                 panel = controller.panels[key]
                 assert panel.isVisible(), f"{key} panel did not show"
+                if key == "chat":
+                    # Verify frozen chat/optional memory modules import and open;
+                    # no credentials, API request, or real player data involved.
+                    assert panel._memory.path == data_root / "chat-memory.json"
+                    assert not panel._memory.enabled and not panel.active
+                    assert not panel._memory.path.exists()
+                    from chat_memory_panel import MemoryPanel
+                    memory_panel = MemoryPanel(panel._memory, panel)
+                    memory_panel.show()
+                    assert memory_panel.isVisible()
+                    memory_panel.close()
+                    assert not panel._memory.path.exists()
                 panel.close()
                 assert controller.pet.isVisible(), "closing a panel hid the pet"
             assert controller.persist(), "save failed"
