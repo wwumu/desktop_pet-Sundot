@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from garden_ecology import restore_ecology, advance as advance_ecology, ecology_seed_rewards, eligible_visitors
+from garden_ecology import restore_ecology, advance as advance_ecology, ecology_seed_rewards, eligible_visitors, stage as ecology_stage
 
 VERSION = 3
 POTS = 4
@@ -131,7 +131,7 @@ LIFE_SNACK_COOLDOWN = 75.0
 
 SETTINGS = {"size": 1.0, "always_on_top": True, "position": None, "quiet": False,
             "life_auto": True, "life_bubbles": True, "life_frequency": "normal", "life_wander": False,
-            "life_visitors": True, "life_preference": "natural"}
+            "life_visitors": True, "life_preference": "natural", "life_routine": True, "life_desk_prop": False}
 
 
 def _life_default(now: float | None = None) -> dict[str, Any]:
@@ -190,7 +190,7 @@ def _restore(value: dict) -> dict:
     if isinstance(raw, dict):
         d["settings"].update({k: v for k, v in raw.items() if k not in SETTINGS})
         d["settings"]["size"] = _number(raw.get("size"), 1.0, .6, 2.4)
-        for k in ("quiet", "always_on_top", "life_auto", "life_bubbles", "life_wander", "life_visitors"):
+        for k in ("quiet", "always_on_top", "life_auto", "life_bubbles", "life_wander", "life_visitors", "life_routine", "life_desk_prop"):
             if isinstance(raw.get(k), bool):
                 d["settings"][k] = raw[k]
         if isinstance(raw.get("life_frequency"), str) and raw["life_frequency"] in LIFE_FREQUENCIES:
@@ -356,7 +356,23 @@ class GameState:
     def desktop_context(self) -> dict[str, Any]:
         """A read-only snapshot for desktop idle scenes, never a collection claim."""
         ecology = self.data["ecology"]
+        outdoor = [c for c in ecology.get("cells",()) if c and c.get("type")=="flower"]
+        facts=[]
+        if any(self.pots) or outdoor:
+            facts.append("flower_present")
+        if any(p and p.get("stage")==3 for p in self.pots) or any(c.get("progress",0)>=100 for c in outdoor):
+            facts.append("flower_bloomed")
+        if self.settings.get("life_wander"):
+            facts.append("wander_allowed")
+        # A decorative desktop projection, never an additional plant or item.
+        sunflower_stage = max([0] + [int(p["stage"]) for p in self.pots if p and p.get("kind")=="sunflower"]
+                              + [ecology_stage(c) for c in outdoor if c.get("item")=="sunflower"])
+        if sunflower_stage==3:
+            facts.append("sunflower_bloomed")
         return {
+            "desk_sunflower_stage": sunflower_stage,
+            "facts": tuple(facts),
+            "flower_discovered": tuple(dict.fromkeys((*self.data["blooms"],*ecology.get("grown",())))),
             "visitors": tuple(k for k in eligible_visitors(ecology) if k in ecology["visitors"]),
             "theme": ecology["theme"],
             "named_flowers": tuple(dict.fromkeys(p["name"] for p in self.pots if p and p["name"])),
@@ -548,7 +564,9 @@ class GameState:
             line = f"小花店收摊，花束都扎好啦！收到 {coins} 枚小零钱。"
         else:
             line = f"读完一段绘本，收好书签和 {coins} 枚小零钱。"
-        return self._life_response("happy", line, "activity_complete", automatic=automatic)
+        result=self._life_response("happy", line, "activity_complete", automatic=automatic)
+        result.update(activity_id=job_id,receipt_id=f"activity:{job_id}:{job['started_at']:.6f}")
+        return result
 
     def buy_food(self, food_id: str, quantity: int = 1) -> dict:
         if food_id not in LIFE_FOODS or type(quantity) is not int or not 1 <= quantity <= 99:
@@ -607,7 +625,9 @@ class GameState:
             line = f"有点饿，自己从零食篮里拿了一份{name}。咔嚓！"
         else:
             line = f"收到{name}！" + self._line("feed", "咔嚓。证据消失了。", "把好味道收藏进肚子里。", "想给院里的小鸟留一点碎屑。")
-        return self._life_response("eat", line, "auto_eat" if automatic else ("food_free" if free else "feed"), automatic=automatic)
+        result=self._life_response("eat", line, "auto_eat" if automatic else ("food_free" if free else "feed"), automatic=automatic)
+        result.update(food_id=chosen,receipt_id=f"food:{chosen}:{now:.6f}")
+        return result
 
     def begin_activity(self, activity_id: str, *, now: float | None = None) -> dict:
         now = self._life_clock(now)

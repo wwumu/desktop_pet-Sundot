@@ -65,7 +65,7 @@ def persistent_data_root(install: Path, frozen: bool) -> Path:
     install = Path(install)
     if not frozen:
         return install / "data_v2"
-    if install.name.casefold() == "sundot" and install.parent.name.casefold() in {"dist", "dist_v2", "dist_v2_1", "dist_v3"}:
+    if install.name.casefold() == "sundot" and install.parent.name.casefold() in {"dist", "dist_v2", "dist_v2_1", "dist_v3", "dist_v4"}:
         project = install.parent.parent
         if (project / "main.py").is_file() and (project / "build.cmd").is_file():
             return project / "data_v2"
@@ -161,6 +161,7 @@ class SundotApp:
     def __init__(self, app: QApplication, data_root: Path, *, use_tray: bool = True):
         from pet import PetWindow
         from state import GameState
+        from daily_life import DailyLife
 
         self.app = app
         self.assets = asset_root()
@@ -169,6 +170,13 @@ class SundotApp:
         self.state = GameState(data_root / "save.json")
         # Settle completed activities without charging hunger for offline time.
         self.last_life_result = self.state.life_tick(online=False)
+        self.daily = DailyLife(data_root / "daily-life.json")
+        # Historical progress is a baseline, not a current encounter. Do not
+        # create new memories for events that happened during a closed session.
+        self._observed_flowers = set(self.state.desktop_context().get("flower_discovered",()))
+        self._weather_controller = None
+        self._weather_transition = None
+        self._weather_transition_seen = []
         self.panels = {}
         self._garden_sign = None
         self._stopping = False
@@ -178,8 +186,12 @@ class SundotApp:
         self.app.setWindowIcon(self.icon)
         self.pet = PetWindow(
             self.assets, self.state.settings, self.perform_action,
-            self.open_menu, self.store_position,
+            self.open_menu, self.store_position,daily=self.daily,
         )
+        from weather_service import WeatherController
+        self._weather_controller=WeatherController(self.data_root,parent=self.app)
+        self._weather_controller.changed.connect(self._weather_changed)
+        self._weather_controller.set_suspended(True)
         self.menu = self.make_menu()
         self.tray = None
         if use_tray and QSystemTrayIcon.isSystemTrayAvailable():
@@ -195,6 +207,7 @@ class SundotApp:
         self.app.aboutToQuit.connect(self.shutdown)
         # A small transparent desktop companion is the only startup window.
         self.pet.show()
+        self.sync_weather_lifecycle()
         self.sync_pet_life()
         self.life_timer = QTimer(self.app, interval=15000)
         self.life_timer.timeout.connect(self.tick_life)
@@ -245,6 +258,8 @@ class SundotApp:
         menu.addSeparator()
         menu.addAction("生活小屋", lambda: self.open_panel("life"))
         menu.addAction("向日葵庭院", lambda: self.open_panel("garden"))
+        menu.addAction("天气小窗（可选联网）", lambda: self.open_panel("weather"))
+        menu.addAction("和 Sundot 聊天（可选 API）", lambda: self.open_panel("chat"))
         games = menu.addMenu("游乐小径")
         games.setStyleSheet(MENU_STYLE)
         games.addAction("逐光小径", lambda: self.open_panel("path"))
@@ -266,6 +281,9 @@ class SundotApp:
         self.quiet_option.triggered.connect(
             lambda checked: self.change_setting("quiet", checked)
         )
+        self.prop_option = options.addAction("桌角小花盆")
+        self.prop_option.setCheckable(True)
+        self.prop_option.triggered.connect(lambda checked: self.change_setting("life_desk_prop", checked))
         options.addAction("日常陪伴设置", lambda: self.open_life_tab(3))
         sizes = options.addMenu("桌宠大小")
         sizes.setStyleSheet(MENU_STYLE)
@@ -306,6 +324,7 @@ class SundotApp:
             self.tray.setToolTip("Sundot · " + activity_brief(life))
         self.top_option.setChecked(bool(self.state.settings.get("always_on_top", True)))
         self.quiet_option.setChecked(bool(self.state.settings.get("quiet", False)))
+        self.prop_option.setChecked(bool(self.state.settings.get("life_desk_prop", False)))
         current = self.state.settings.get("size", 1.0)
         best_size = min(self.size_actions, key=lambda size: abs(size - current))
         self.size_actions[best_size].setChecked(True)
@@ -335,6 +354,7 @@ class SundotApp:
         else:
             self.pet.show()
             self.state.sync_sleeping(self.pet.is_sleeping())
+        self.sync_weather_lifecycle()
         self.refresh_life(result)
         self.sync_menu()
 
@@ -353,6 +373,7 @@ class SundotApp:
     def change_setting(self, key: str, value: object) -> None:
         self.state.settings[key] = value
         self.pet.apply_settings(self.state.settings)
+        self.sync_weather_lifecycle()
         self.persist()
         self.refresh_life()
 
@@ -361,9 +382,159 @@ class SundotApp:
         pt = self.pet.pos()
         self.store_position(pt.x(), pt.y())
 
+    def desktop_context(self) -> dict:
+        context = self.state.desktop_context()
+        # The optional weather controller may later contribute verified
+        # current categories; never infer a city or weather from the system.
+        context["weather_tags"]=self.weather_tags()
+        return context
+
+    def weather_snapshot(self) -> dict:
+        if self._weather_controller is None:
+            return {"kind":"unknown","freshness":"unknown"}
+        return self._weather_controller.view().as_dict()
+
+    def weather_tags(self) -> tuple:
+        weather=self.weather_snapshot()
+        if weather.get("freshness")!="fresh":
+            return ()
+        primary=weather.get("kind")
+        tags=[primary] if primary in ("clear","partly_cloudy","overcast","fog","drizzle","rain","snow","thunder") else []
+        # During a strong storm/heavy rain, give that primary scene the
+        # opportunity rather than piling temperature/wind props onto it.
+        if primary=="thunder" or (primary=="rain" and weather.get("intensity")=="heavy"):
+            return tuple(tags)
+        if weather.get("wind_band")=="windy":
+            tags.append("wind")
+        if weather.get("thermal") in ("hot","cold"):
+            tags.append(weather["thermal"])
+        return tuple(tags)
+
+    @staticmethod
+    def _weather_renderer(kind) -> str | None:
+        return {"clear":"weather_sun","partly_cloudy":"weather_cloud","overcast":"weather_overcast",
+                "fog":"weather_fog","drizzle":"weather_drizzle","rain":"weather_rain",
+                "snow":"weather_snow","thunder":"weather_storm","wind":"weather_wind",
+                "hot":"weather_hot","cold":"weather_cold"}.get(kind)
+
+    @staticmethod
+    def _weather_valid(tags) -> set[str]:
+        from daily_life import CLIPS, normalize_weather
+        normalized=normalize_weather(tags)
+        return {clip for clip,spec in CLIPS.items() if spec.weather.intersection(normalized)}
+
+    def sync_weather_lifecycle(self) -> None:
+        if self._weather_controller is None or self._stopping:
+            return
+        paused=not self.pet.isVisible() or bool(self.state.settings.get("quiet"))
+        if paused:
+            self._weather_transition=None
+        self._weather_controller.set_suspended(paused)
+
+    def _weather_changed(self, _view=None) -> None:
+        if self._stopping:
+            return
+        weather=self.weather_snapshot()
+        tags=self.weather_tags()
+        self.pet.update_weather_tags(tags)
+        valid=self._weather_valid(tags)
+        active=self.pet._episode_id
+        if active and active.startswith("weather_") and active not in valid:
+            self.pet.cancel_episode()
+            self.pet._episode_director.suppress()
+        garden=self.panels.get("garden")
+        if garden is not None and garden.isVisible():
+            garden.set_environment(weather)
+        tid=weather.get("transition_id")
+        if (weather.get("freshness")=="fresh" and isinstance(tid,str)
+                and tid not in self._weather_transition_seen):
+            self._weather_transition_seen=(self._weather_transition_seen+[tid])[-16:]
+            renderer=self._weather_renderer(weather.get("kind"))
+            if renderer in valid and self.pet.isVisible() and not self.state.settings.get("quiet"):
+                self._weather_transition=(renderer,time.monotonic()+180.)
+        if self._weather_transition is not None and self._weather_transition[0] not in valid:
+            self._weather_transition=None
+
+    def _offer_weather_transition(self) -> bool:
+        pending=self._weather_transition
+        if pending is None:return False
+        renderer,deadline=pending
+        valid=self._weather_valid(self.weather_tags())
+        if (time.monotonic()>deadline or renderer not in valid or
+                not self.state.settings.get("life_routine",True)):
+            self._weather_transition=None
+            return False
+        if not self.pet.can_idle_comment():
+            return False
+        if len(self.pet._art.seat_clips.get("episode_"+renderer,()))<4:
+            self._weather_transition=None
+            return False
+        # One confirmed weather change, one visual opportunity at a safe gap.
+        # It is not a resource event or a command to interrupt the pet.
+        self._weather_transition=None
+        return self.pet.consider_episode(self.desktop_context(),
+                     {"event":"ambient","animation":renderer,"weather_transition":True})
+
+    def chat_context(self) -> dict:
+        # Public, bounded game facts only. The ChatPanel independently asks
+        # whether the user shares these, never passes city or private files.
+        life=self.state.life
+        job=life.get("activity")
+        context={"fullness":life.get("fullness",0.),
+                 "activity":job.get("id") if isinstance(job,dict) else None,
+                 "foods":{k:life.get("foods",{}).get(k,0) for k in ("cookie","seed","cake")}}
+        view=self.weather_snapshot()
+        if view.get("freshness")=="fresh":
+            kind={"partly_cloudy":"cloudy","thunder":"thunderstorm"}.get(view.get("kind"),view.get("kind"))
+            if kind in ("clear","cloudy","overcast","fog","drizzle","rain","snow","thunderstorm"):
+                context["weather"]={"fresh":True,"condition":kind,"temperature":view.get("temperature_c"),
+                                    "wind":view.get("wind_kmh")}
+        return context
+
+    def chat_action(self, action: str, args: dict) -> dict:
+        # Defense in depth: only the locally confirmed, typed game actions
+        # accepted by the optional ChatPanel ever reach this mapping.
+        if isinstance(args,dict):
+            if action=="express" and set(args)=={"mood"} and args["mood"] in ("happy","curious","idle"):
+                self.react(args["mood"],"",action="chat")
+                return {"ok":True,"text":"她做了个小表情。"}
+            if action=="feed_food" and set(args)=={"food_id"} and args["food_id"] in ("cookie","seed","cake"):
+                return self.life_action("feed_food",args["food_id"])
+            if action=="begin_activity" and set(args)=={"activity_id"} and args["activity_id"] in ("read","garden","nap","shop"):
+                return self.life_action("begin_activity",args["activity_id"])
+            if action=="cancel_activity" and not args:
+                return self.life_action("cancel_activity")
+        return {"ok":False,"text":"不支持这个游戏操作。"}
+
+    def daily_ui_context(self) -> dict:
+        context=self.daily.context()
+        context["memories"]=self.daily.recent_memories()[-8:]
+        if hasattr(self.daily,"recent_history"):
+            context["history"]=self.daily.recent_history()[-8:]
+        return context
+
+    def daily_action(self, method: str) -> None:
+        if method=="reset_habits":
+            self.daily.reset_habits()
+        elif method=="clear_memories":
+            self.daily.clear_memories()
+
+    def _record_receipt(self,result:dict | None) -> None:
+        if not (result and self.pet.isVisible() and self.state.settings.get("life_routine",True)):
+            return
+        if result.get("event") in {"feed","food_free","auto_eat"} and result.get("ok") and result.get("food_id"):
+            self.daily.record_fact("food",result["food_id"],event_id=result.get("receipt_id"))
+        elif result.get("event")=="activity_complete" and result.get("ok") and result.get("activity_id"):
+            self.daily.record_fact("activity",result["activity_id"],event_id=result.get("receipt_id"))
+
     def sync_pet_life(self) -> None:
         self.pet.update_life(self.state.life, self.state.settings)
-        context = self.state.desktop_context()
+        context = self.desktop_context()
+        known=set(context.get("flower_discovered",()))
+        if self.pet.isVisible() and self.state.settings.get("life_routine",True):
+            for newly in sorted(known-self._observed_flowers):
+                self.daily.record_fact("flower",newly,event_id=f"flower-discovered:{newly}")
+        self._observed_flowers=known
         context.setdefault("discovered_ids", tuple(self.state.data.get("ecology", {}).get("visitors", ())))
         settings = self.state.settings
         allowed = (self.pet.isVisible() and settings.get("life_visitors", True)
@@ -373,10 +544,10 @@ class SundotApp:
         ids = list(context.get("visitors", ())) if allowed else []
         self.pet.update_ecology(ids, context)
 
-    def react(self, animation: str, text: str, *, action: str | None = None) -> None:
+    def react(self, animation: str, text: str, *, action: str | None = None, receipt: dict | None = None) -> None:
         self.sync_pet_life()
         if self.pet.isVisible():
-            self.pet.react(animation, text, action=action)
+            self.pet.react(animation, text, action=action,receipt=receipt)
             self.state.sync_sleeping(self.pet.is_sleeping())
 
     def refresh_life(self, result: dict | None = None) -> None:
@@ -391,6 +562,7 @@ class SundotApp:
                 panel.receive_result(result)
         garden = self.panels.get("garden")
         if garden is not None and garden.isVisible():
+            garden.set_environment(self.weather_snapshot())
             signature = garden_refresh_signature(self.state.data)
             if signature != self._garden_sign:
                 self.refresh_visible_garden(garden, signature)
@@ -421,7 +593,8 @@ class SundotApp:
         QTimer.singleShot(0, restore_scroll)
 
     def show_reaction(self, result: dict, *, action: str | None = None) -> None:
-        self.react(result.get("animation", "idle"), result.get("text", ""), action=action)
+        self._record_receipt(result)
+        self.react(result.get("animation", "idle"), result.get("text", ""), action=action,receipt=result)
         self.refresh_life(result)
 
     def life_action(self, method: str, *args) -> dict:
@@ -431,12 +604,17 @@ class SundotApp:
             raise ValueError(method)
         self.state.sync_sleeping(self.pet.is_sleeping())
         result = getattr(self.state, method)(*args)
+        if (method=="begin_activity" and args and result.get("ok")
+                and self.state.settings.get("life_routine",True)):
+            self.daily.record_player(args[0])
         self.show_reaction(result, action="feed" if method == "feed_food" and result.get("ok") else None)
         return result
 
     def tick_life(self) -> None:
         visible = self.pet.isVisible()
+        self.sync_weather_lifecycle()
         result = self.state.life_tick(online=visible)
+        self._record_receipt(result)
         self.sync_scene_blocker()
         self.refresh_life(result)
         if not visible:
@@ -446,9 +624,11 @@ class SundotApp:
             # The state has already settled the real action. Queue the visual
             # receipt independently of optional desktop vignettes.
             self.pet.ambient_react(result.get("animation", "idle"), result.get("text", ""),
-                                   meaningful=True)
+                                   meaningful=True,receipt=result)
         elif event == "activity_progress":
             self.pet.ambient_react(result.get("animation", "idle"), result.get("text", ""))
+        elif self._offer_weather_transition():
+            pass
         elif event == "ambient":
             self._ambient_visits += 1
             animation = result.get("animation", "idle")
@@ -459,11 +639,11 @@ class SundotApp:
             if remark and self.pet.can_idle_comment():
                 self.pet.ambient_react(animation, result.get("text", ""))
             elif animation == "sleep" and self.state.settings.get("life_preference") == "nap":
-                self.pet.consider_episode(self.state.desktop_context())
+                self.pet.consider_episode(self.desktop_context())
             else:
-                self.pet.consider_episode(self.state.desktop_context(), result)
+                self.pet.consider_episode(self.desktop_context(), result)
         else:
-            self.pet.consider_episode(self.state.desktop_context())
+            self.pet.consider_episode(self.desktop_context())
         self.state.sync_sleeping(self.pet.is_sleeping())
 
     def open_life_tab(self, index: int) -> None:
@@ -475,9 +655,18 @@ class SundotApp:
         # should see the rendered pose, including after hidden/ambient changes.
         if action not in {"idle_sleep", "wake"}:
             self.state.sync_sleeping(self.pet.is_sleeping())
+        if self.state.settings.get("life_routine",True) and action!="idle_sleep" and not self.pet._ambient_callback:
+            key="play" if action=="play" else "pet"
+            self.daily.record_player(key)
+            if action in ("pat","ears","tail","play"):
+                self.daily.record_fact("pet",action)
+            if action=="play":
+                self.daily.record_fact("play","toy")
         self.show_reaction(self.state.interact(action), action=action)
 
     def award(self, game: str, result: dict) -> None:
+        if self.state.settings.get("life_routine",True):
+            self.daily.record_player("play")
         self.show_reaction(self.state.award_game(game, result))
 
     def open_panel(self, key: str) -> None:
@@ -485,17 +674,25 @@ class SundotApp:
         if panel is None:
             if key == "life":
                 from life import LifeWindow
-                panel = LifeWindow(self.state, self.assets, self.life_action, self.change_setting)
+                panel = LifeWindow(self.state, self.assets, self.life_action, self.change_setting,
+                                   daily_context=self.daily_ui_context,on_daily_action=self.daily_action)
                 if self.last_life_result:
                     panel.receive_result(self.last_life_result)
             elif key == "garden":
                 from garden import GardenWindow
-                panel = GardenWindow(self.state, self.react, self.open_panel)
+                panel = GardenWindow(self.state, self.react, self.open_panel,
+                                     visual_settings_path=self.data_root/"garden-visual.json")
                 if hasattr(panel, "set_catch_available"):
                     from importlib.util import find_spec
                     panel.set_catch_available(find_spec("catchgame") is not None)
                 if hasattr(panel, "set_bouquet_available"):
                     panel.set_bouquet_available(find_spec("bouquet") is not None)
+            elif key == "weather":
+                from weather_panel import WeatherPanel
+                panel=WeatherPanel(self._weather_controller)
+            elif key == "chat":
+                from chat_panel import ChatPanel
+                panel=ChatPanel(context_provider=self.chat_context,action_handler=self.chat_action)
             elif key == "path":
                 from pathgame import PathGameWindow
                 panel = PathGameWindow(
@@ -525,8 +722,11 @@ class SundotApp:
             if hasattr(panel, "finished"):
                 panel.finished.connect(lambda _=None: QTimer.singleShot(0, self.sync_scene_blocker))
         if key in {"garden", "life"}:
+            if key=="garden" and self.state.settings.get("life_routine",True):
+                self.daily.record_player("garden")
             panel.refresh()
             if key == "garden":
+                panel.set_environment(self.weather_snapshot())
                 self._garden_sign = garden_refresh_signature(self.state.data)
             if key == "life" and self.last_life_result:
                 panel.receive_result(self.last_life_result)
@@ -544,6 +744,11 @@ class SundotApp:
             return
         self._stopping = True
         self.life_timer.stop()
+        if self._weather_controller is not None:
+            self._weather_controller.close()
+        chat=self.panels.get("chat")
+        if chat is not None:
+            chat.shutdown()
         try:
             self.state.life_tick(online=False)
             self.persist()

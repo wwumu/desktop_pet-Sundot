@@ -9,7 +9,7 @@ from collections.abc import Callable
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QLinearGradient,
                            QPainter, QPainterPath, QPen, QPixmap, QPolygonF)
-from PySide6.QtWidgets import (QAbstractButton, QDialog, QFrame, QGridLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QAbstractButton, QCheckBox, QDialog, QFrame, QGridLayout, QHBoxLayout,
                                QInputDialog, QLabel, QMenu, QMessageBox, QPushButton,
                                QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout,
                                QWidget)
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (QAbstractButton, QDialog, QFrame, QGridLayout, QH
 from state import BADGES, DECOR, DIARY, FLOWERS, POTS, SLOTS, GameState
 import state as _model
 from garden_scene import Art, GardenScene, MemoryArt
+from garden_environment import VisualPreferences, environment
 try:
     from garden_workshop import WorkshopWidget
     from garden_ecology import ecology_summary
@@ -378,7 +379,7 @@ class GardenWindow(QWidget):
     """Compact, user-opened window with garden, diary and collection pages."""
 
     def __init__(self, state: GameState, on_reaction: Callable[[str, str], None],
-                 on_launch_game: Callable[[str], None]):
+                 on_launch_game: Callable[[str], None], *, visual_settings_path=None):
         super().__init__(None, Qt.WindowType.Window)
         self.setObjectName("SundotGarden")
         self.setWindowTitle("Sundot · 小小庭院")
@@ -388,6 +389,10 @@ class GardenWindow(QWidget):
         self.state = state
         self.on_reaction = on_reaction
         self.on_launch_game = on_launch_game
+        self._visual_settings_path=visual_settings_path
+        self._visual_prefs=VisualPreferences.load(visual_settings_path)
+        self._weather=None
+        self._now_override=None
         self._selection = 0
         self._journal_sign = None
         self._catalog_sign = None
@@ -398,6 +403,22 @@ class GardenWindow(QWidget):
         root.setContentsMargins(12, 12, 12, 10)
         root.setSpacing(8)
         root.addWidget(Hero())
+        # View-only settings kept separate from the player's garden habitat.
+        environment_row=QHBoxLayout()
+        self.follow_environment=QCheckBox("跟随时间天气")
+        self.follow_environment.setChecked(self._visual_prefs.follow)
+        self.follow_environment.setToolTip("按本地时间和已启用的实时天气改变虚拟庭院景观，不会改变花期、库存、访客或生境。取消选中即恢复手动主题。")
+        self.animate_environment=QCheckBox("动态")
+        self.animate_environment.setChecked(self._visual_prefs.motion)
+        self.animate_environment.setEnabled(self._visual_prefs.follow)
+        self.animate_environment.setToolTip("关闭时仍保留时间与天气的静态景观，只关闭天气动态效果。")
+        self.environment_caption=_label("",prop="chip")
+        environment_row.addWidget(self.follow_environment)
+        environment_row.addWidget(self.animate_environment)
+        environment_row.addStretch()
+        environment_row.addWidget(self.environment_caption)
+        root.addLayout(environment_row)
+
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
@@ -519,7 +540,7 @@ class GardenWindow(QWidget):
 
         self.workshop = None
         if WorkshopWidget is not None:
-            self.workshop = WorkshopWidget(self.state,self.on_reaction)
+            self.workshop = WorkshopWidget(self.state,self.on_reaction,on_manual_theme=self._manual_theme)
             self.tabs.addTab(self.workshop,"花圃工坊")
 
         diary_scroll, _, self.diary_layout = _scroll()
@@ -559,11 +580,41 @@ class GardenWindow(QWidget):
         self.clock = QTimer(self)
         self.clock.setInterval(500)
         self.clock.timeout.connect(self._update_care)
+        self.clock.timeout.connect(self._refresh_environment)
+        self.follow_environment.toggled.connect(self._visual_changed)
+        self.animate_environment.toggled.connect(self._visual_changed)
+        self._refresh_environment()
         self.tabs.currentChanged.connect(self._tab_changed)
         self.refresh()
 
+    def set_environment(self, weather, now=None):
+        # Supply a weather snapshot (now can override the clock for previews).
+        self._weather=weather
+        self._now_override=now
+        self._refresh_environment()
+
+    def _refresh_environment(self):
+        env=environment(self._visual_prefs,self._weather,self._now_override)
+        self.environment_caption.setText(env.caption())
+        self.scene.set_environment(env)
+        if self.workshop is not None:self.workshop.set_environment(env)
+
+    def _visual_changed(self,*_):
+        self._visual_prefs=VisualPreferences(self.follow_environment.isChecked(),
+                                            self.animate_environment.isChecked())
+        self._refresh_environment()
+        if not self._visual_prefs.save(self._visual_settings_path):
+            self.environment_caption.setToolTip("景观偏好暂未保存；当前会话仍有效。")
+        else:
+            self.environment_caption.setToolTip("虚拟景观，仅影响外观。")
+        self.animate_environment.setEnabled(self._visual_prefs.follow)
+
+    def _manual_theme(self):
+        self.follow_environment.setChecked(False)
+
     def showEvent(self, event):
         super().showEvent(event)
+        self._refresh_environment()
         self.refresh()
         self.clock.start()
 

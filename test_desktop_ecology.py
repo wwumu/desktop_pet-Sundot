@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock
 
 from desktop_ecology import (EpisodeDirector, EpisodePlan, NapRhythm, SPECS,
-                             compose_episode, nap_profile, visitor_phase)
+                             available_episodes, compose_episode, nap_profile, visitor_phase)
 
 
 class DeskEpisodes(unittest.TestCase):
@@ -70,6 +70,22 @@ class DeskEpisodes(unittest.TestCase):
         self.assertIsNone(self.offer(available=("read",), opportunity=True))
         self.now += 250
         self.assertEqual(self.offer(available=("read",), opportunity=True).name, "read")
+
+    def test_v4_never_offers_partial_or_receipt_only_art(self):
+        strip=[((10,i),200,0.) for i in range(4)]
+        frames={"episode_weather_wind_pinwheel":strip[:3],
+                "episode_groom_tail_enter":strip[:1],
+                "episode_groom_tail_hold":strip[:1]}
+        for name in ("eat_seed","eat_cake","shopwrap"):
+            for phase in ("enter","hold","exit"):
+                frames["episode_"+name+"_"+phase]=strip
+        self.assertFalse(available_episodes(frames,v4=True))
+        frames["episode_groom_tail_exit"]=strip[:1]
+        frames["episode_weather_wind_pinwheel"]=strip
+        self.assertEqual(set(available_episodes(frames,v4=True)),{"groom_tail","weather_wind_pinwheel"})
+        seq=compose_episode(EpisodePlan("weather_wind_pinwheel",(3200,)),frames,(0,0))
+        self.assertIn((strip[2][0],3200,0.),seq)
+        self.assertEqual(seq[-2][0],strip[3][0])
 
     def test_vignette_compilation_and_transitions(self):
         n = (0, 0)

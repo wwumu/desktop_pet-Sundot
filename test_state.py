@@ -37,6 +37,23 @@ class GardenRules(unittest.TestCase):
         self.assertIsNone(GameState(self.path).pots[0])
         self.assertIn("sunflower", GameState(self.path).data["blooms"])
 
+    def test_desk_pot_is_optional_read_only_live_sunflower_projection(self):
+        self.assertFalse(self.state.settings["life_desk_prop"])
+        cell=self.state.data["ecology"]["cells"][6]
+        self.assertEqual(cell["item"],"sunflower")
+        for progress,stage in ((0,0),(23,1),(62,2),(100,3)):
+            cell["progress"]=progress
+            before=json.dumps(self.state.data,sort_keys=True,ensure_ascii=False)
+            self.assertEqual(self.state.desktop_context()["desk_sunflower_stage"],stage)
+            self.assertEqual(json.dumps(self.state.data,sort_keys=True,ensure_ascii=False),before)
+        cell["item"]="daisy"
+        self.assertEqual(self.state.desktop_context()["desk_sunflower_stage"],0)
+        self.state.pots[0]={"kind":"sunflower","stage":2,"name":"","ready_at":0.}
+        self.assertEqual(self.state.desktop_context()["desk_sunflower_stage"],2)
+        self.state.settings["life_desk_prop"]=True
+        self.assertTrue(self.state.save())
+        self.assertTrue(GameState(self.path).settings["life_desk_prop"])
+
     def test_backup_recovers_without_overwriting_sole_valid_copy(self):
         self.state.settings["position"] = [-650, 40]
         self.assertTrue(self.state.save())

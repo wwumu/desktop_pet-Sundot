@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (QAbstractButton, QComboBox, QFrame, QGridLayout, 
     QLabel, QMenu, QDialog, QInputDialog, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget)
 
 import garden_ecology as eco
+from garden_environment import (GardenEnvironment, outdoor_backdrop,
+    paint_outdoor_atmosphere, paint_water_ripple)
 
 ROOT=Path(__file__).resolve().parent/"assets"
 ART=ROOT/"ecology"
@@ -63,10 +65,29 @@ class PlotCanvas(QWidget):
         self.selected=6;self.hover=-1;self.press=-1;self.tool=None;self.render_mode="live"
         self._down=None;self._drag=False;self._sprites={};self._tints={}
         self.backdrop=QPixmap(str(ART/"backdrop.png"));self._theme_backdrops={}
+        self._environment=GardenEnvironment()
+        self._environment_cache={}
+        self._visual_seconds_override=None
+        self._environment_timer=QTimer(self)
+        self._environment_timer.setInterval(140)
+        self._environment_timer.timeout.connect(self.update)
         self.setMouseTracking(True);self.setMinimumHeight(322);self.setMinimumWidth(360)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding)
         self.setAccessibleName("花圃自由布置区，20个位置，可拖动交换")
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+    def set_environment(self,env):
+        if env==self._environment:return
+        self._environment=env
+        self._sync_environment_timer()
+        self.update()
+    def _sync_environment_timer(self):
+        if self.isVisible() and self.render_mode=="live" and self._environment.moving:
+            if not self._environment_timer.isActive():self._environment_timer.start()
+        else:self._environment_timer.stop()
+    def showEvent(self,event):
+        super().showEvent(event);self._sync_environment_timer()
+    def hideEvent(self,event):
+        self._environment_timer.stop();super().hideEvent(event)
     def sizeHint(self):return QSize(600,420)
     def _area(self):
         w=min(float(self.width()),float(self.height())*4/3)
@@ -235,25 +256,31 @@ class PlotCanvas(QWidget):
         scene=self._area();field=self._field()
         _box(p,scene,"#e5ecce","#a2ab88",12)
         theme=self.data["theme"]
-        custom=None
-        if theme!="morning":
+        visual_theme=self._environment.outdoor_theme() if self._environment.follow else theme
+        custom=None;variant=None
+        if not self._environment.follow and theme!="morning":
             if theme not in self._theme_backdrops:
                 self._theme_backdrops[theme]=QPixmap(str(ART/f"backdrop_{theme}.png"))
             alt=self._theme_backdrops[theme]
             if not alt.isNull():custom=alt
         backdrop=self.backdrop if custom is None else custom
+        if self._environment.follow:
+            backdrop,variant=outdoor_backdrop(ART,self._environment,self._environment_cache,theme)
+        clip=QPainterPath();clip.addRoundedRect(scene,11,11);p.setClipPath(clip)
         if not backdrop.isNull():
-            clip=QPainterPath();clip.addRoundedRect(scene,11,11);p.setClipPath(clip)
             p.drawPixmap(scene,backdrop,QRectF(backdrop.rect()))
         else:
             _box(p,field.adjusted(-6,-6,6,6),"#c7d5a1","#b4c48d",8)
             for k in range(9):
                 x=scene.x()+scene.width()*(.035+k*.115)
                 _ell(p,QRectF(x,scene.bottom()-10,19,8),"#8bac79")
-        if custom is None:p.fillRect(scene,THEME_TINT[theme])
-        if theme=="night":
-            # Foreground stays crisp; fallback night has a moon cue.
-            if custom is None:
+        t=self._visual_seconds_override if self._visual_seconds_override is not None else time.monotonic()
+        if not self._environment.follow and custom is None:p.fillRect(scene,THEME_TINT[theme])
+        if self._environment.follow and variant is None:p.fillRect(scene,THEME_TINT[visual_theme])
+        paint_outdoor_atmosphere(p,scene,self._environment,variant,t)
+        if visual_theme=="night":
+            # Keep the actual layout intact; visual light follows the scene only.
+            if not self._environment.follow and custom is None:
                 y=scene.y()+scene.height()*.08;x=scene.right()-scene.width()*.095
                 _ell(p,QRectF(x-13,y-10,23,23),"#f4eac1")
                 _ell(p,QRectF(x-3,y-14,23,23),"#7c86a8")
@@ -287,6 +314,18 @@ class PlotCanvas(QWidget):
             if c:
                 if self._drag and i==self.press:p.setOpacity(.48)
                 self._draw_cell(p,c,draw);p.setOpacity(1.)
+                if self._environment.follow and c["type"]=="habitat" and c["item"] in ("pond","basin"):
+                    water_art=self._get("ecology",c["item"])
+                    if not water_art.isNull():
+                        ratio=min(draw.width()/water_art.width(),draw.height()/water_art.height())
+                        pw,ph=water_art.width()*ratio,water_art.height()*ratio
+                        # Match the fitted sprite, not the entire tile. Pond's lily pads
+                        # occupy the right hand side; use open water to their left.
+                        px=draw.center().x()-pw/2;py=draw.bottom()-ph
+                        bounds=(.15,.62,.29,.16) if c["item"]=="pond" else (.18,.34,.60,.14)
+                        surface=QRectF(px+bounds[0]*pw,py+bounds[1]*ph,
+                                       bounds[2]*pw,bounds[3]*ph)
+                        paint_water_ripple(p,surface,self._environment,t,i)
                 if live and eco.is_flower(c) and c["progress"]<100:
                     w=r.width()*.52;x=r.center().x()-w/2;y=r.bottom()-4
                     _box(p,QRectF(x,y,w,3),"#dccfb2",None,1.5)
@@ -297,7 +336,7 @@ class PlotCanvas(QWidget):
                 k,item,variant=self.tool
                 ghost=eco.flower(item,variant,100.) if k=="flower" else {"type":k,"item":item}
                 p.setOpacity(.42);self._draw_cell(p,ghost,draw);p.setOpacity(1.)
-        t=time.monotonic()
+        if self._environment.follow and not self._environment.motion:t=0.0
         occupied={}
         for j,key in enumerate(eco.eligible_visitors(self.data) if self.render_mode!="blueprint" else []):
             preferred=SITES.get(key,())
@@ -356,7 +395,7 @@ def _card(title,desc,status,art=None,owned=True):
 
 def render_plot(source,data,mode,width=480):
     """Read-only render of a detached canvas in the same artwork and geometry."""
-    # PlotCanvas has no timer or state writes. Use the source caches only so
+    # The detached canvas never runs a live timer or writes state. Share caches so
     # modal previews don't repeatedly decode the same sprites.
     canvas=PlotCanvas(copy.deepcopy(data),lambda *a,**k:None,lambda *_:None,lambda *_:None)
     canvas.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen,True)
@@ -365,6 +404,10 @@ def render_plot(source,data,mode,width=480):
     canvas._sprites=source._sprites;canvas._tints=source._tints
     canvas._theme_backdrops=source._theme_backdrops
     canvas.render_mode=mode;canvas.selected=-1;canvas.hover=-1
+    if mode=="postcard":
+        canvas._environment_cache=source._environment_cache
+        canvas.set_environment(source._environment)
+        canvas._visual_seconds_override=time.monotonic()
     canvas.resize(width,round(width*3/4))
     result=canvas.grab()
     canvas.deleteLater()
@@ -395,10 +438,10 @@ QLabel#BlueprintInfo{color:#685938;background:#f7eed5;border-radius:8px;padding:
         self.cards=QHBoxLayout();self.cards.setSpacing(7);layout.addLayout(self.cards)
         footer=QHBoxLayout()
         self.post_btn=_button("保存当前花圃明信片",self._postcard)
-        self.post_btn.setToolTip("仅保存实际花圃画布，不含界面，不改变布局与成长。")
+        self.post_btn.setToolTip("仅保存虚拟景观画布，不含界面，不改变布局与成长。")
         footer.addWidget(self.post_btn);footer.addStretch()
         footer.addWidget(_button("返回花圃",self.reject,primary=True));layout.addLayout(footer)
-        self.status=_label("明信片采用此刻实际花期与访客，仅在主动点击时保存。",True)
+        self.status=_label("明信片记录当前虚拟景观、花期与访客，仅在主动点击时保存。",True)
         self.status.setObjectName("BlueprintInfo");layout.addWidget(self.status)
         self.rebuild()
     def rebuild(self):
@@ -450,7 +493,7 @@ QLabel#BlueprintInfo{color:#685938;background:#f7eed5;border-radius:8px;padding:
 
 class WorkshopWidget(QWidget):
     """Independent tab; rendering is read-only. Timer updates only while visible."""
-    def __init__(self,state,on_reaction):
+    def __init__(self,state,on_reaction,*,on_manual_theme=None):
         super().__init__();self.state=state;self.on_reaction=on_reaction
         if not isinstance(state.data.get("ecology"),dict):
             state.data["ecology"]=eco.restore_ecology()
@@ -466,7 +509,8 @@ class WorkshopWidget(QWidget):
         stage=QWidget();stage.setLayout(layout);self.tabs.addTab(stage,"布置")
         top=QHBoxLayout();self.theme=QComboBox()
         for key,t in eco.THEMES.items():self.theme.addItem(t[0],key)
-        top.addWidget(_label("光照主题",True));top.addWidget(self.theme);top.addStretch()
+        self.theme.setToolTip("控制格子的生境光照。手动选择时，景观也会锁定在此主题；跟随时间天气只改变外观，不改变种植生境。")
+        top.addWidget(_label("光照生境",True));top.addWidget(self.theme);top.addStretch()
         self.palette=QComboBox();self.palette.setMinimumContentsLength(13);self.palette.setToolTip("在工具箱选择种子或摆件，再点空地布置；已有物件可以拖动换位。");top.addWidget(self.palette,1)
         layout.addLayout(top)
         self.canvas=PlotCanvas(self.data,self._cell,self._move,self._menu)
@@ -487,9 +531,13 @@ class WorkshopWidget(QWidget):
         for label,name in (("访客图鉴","vis_layout"),("构图纪念","orders_layout"),("花色收藏","colors_layout")):
             sc,v=_scroll();self.tabs.addTab(sc,label);setattr(self,name,v)
         self.palette.currentIndexChanged.connect(self._tool);self.theme.currentIndexChanged.connect(self._theme)
+        if on_manual_theme is not None:
+            self.theme.activated.connect(lambda *_: on_manual_theme())
         self.tabs.currentChanged.connect(lambda _:self.refresh())
         self.timer=QTimer(self);self.timer.setInterval(650);self.timer.timeout.connect(self._tick)
         self.refresh()
+    def set_environment(self,env):
+        self.canvas.set_environment(env)
     def _life_count(self):
         life=getattr(self.state,"life",{}) or {}
         return life.get("completed",{}).get("garden",0) if isinstance(life,dict) else 0
@@ -578,6 +626,8 @@ class WorkshopWidget(QWidget):
             image=render_plot(self.canvas,self.data,"postcard",960)
             if image.isNull():
                 return False,"没能绘制这张明信片。",None
+            image=image.toImage()
+            image.setText("Description","Sundot 虚拟景观明信片 · "+self.canvas._environment.caption())
             temp=folder/("."+uuid.uuid4().hex+".tmp")
             try:
                 if not image.save(str(temp),"PNG"):

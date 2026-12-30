@@ -1,0 +1,444 @@
+"""Optional chat dialog. All API configuration and history are session-only."""
+from __future__ import annotations
+
+import time
+from typing import Callable, Mapping
+from urllib.parse import urlsplit
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QHBoxLayout,
+    QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
+    QVBoxLayout, QWidget,
+)
+
+from chat_service import (
+    MAX_USER_CHARS, ChatConfig, ChatError, ChatResponse, ChatService, IntentGate,
+    bounded_history, context_text, public_context,
+)
+
+_STYLE = """
+QDialog { background: #f7f2e8; color: #3f4433; }
+QWidget { color: #3f4433; font-family:'Microsoft YaHei UI','Segoe UI'; font-size: 12px; }
+QFrame#card { background: #fffcf4; border: 1px solid #d8c9a7; border-radius: 12px; }
+QLabel#title { color: #56703b; font-size: 21px; font-weight: bold; }
+QLabel#muted { color: #706d5f; }
+QLabel#status { color: #536a38; font-weight: bold; }
+QLabel#status[warning="true"] { color: #9b6235; }
+QLineEdit,QPlainTextEdit,QSpinBox,QComboBox {
+  background: #fffdf8; border: 1px solid #d5c8a8; border-radius: 7px; padding: 5px;
+  selection-background-color: #aeba8c; color:#353d2a;
+}
+QPlainTextEdit { padding: 8px; }
+QPushButton {
+  background: #eee4ce; border: 1px solid #cabd97; border-radius: 7px; padding: 6px 10px;
+}
+QPushButton:hover { background: #e3e6ce; }
+QPushButton#primary { background: #8c9e59; color: #fffdee; border-color: #74864a; font-weight: bold; }
+QPushButton#primary:hover { background: #7e914b; }
+QPushButton:disabled { color: #9e998b; background: #e6e0d4; border-color: #d8ccba; }
+QScrollArea { background: #fffcf4; border: none; }
+QWidget#configFields { background: #fffcf4; }
+"""
+
+
+class ChatPanel(QDialog):
+    """Use from a *user-opened* menu; no constructor or show event sends a request.
+
+    context_provider() may return public GameState facts; they are only read
+    for an explicitly opted-in send (or a separately confirmed local inspection).
+    action_handler(action, args) is called only after a local confirmation, and
+    should itself check the fixed allowed enum before mapping to GameState.
+    """
+
+    def __init__(self, context_provider: Callable[[], Mapping] | None = None,
+                 action_handler: Callable[[str, dict], object] | None = None,
+                 parent: QWidget | None = None, *,
+                 service: ChatService | None = None, minimum_send_gap: float = 1.5):
+        super().__init__(parent)
+        self.setWindowTitle("Sundot · 小小闲聊")
+        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
+        self.setStyleSheet(_STYLE)
+        self.resize(540, 690)
+        self.setMinimumSize(370, 440)
+        self._provider = context_provider
+        self._handler = action_handler
+        # Credential/config and history exist only in process memory.
+        self._config: ChatConfig | None = None
+        self._history: list[dict] = []
+        self._current_id: str | None = None
+        self._current_text: str = ""
+        self._next_send = 0.
+        self._min_gap = max(0., float(minimum_send_gap))
+        self._gate = IntentGate()
+        self._service = service if service is not None else ChatService(self)
+        self._service.succeeded.connect(self._reply)
+        self._service.failed.connect(self._error)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 13, 14, 13)
+        layout.setSpacing(8)
+
+        title = QLabel("和 Sundot 聊聊天")
+        title.setObjectName("title")
+        layout.addWidget(title)
+        intro = QLabel("只有你主动发送消息才会联系自己选择的 API；平时的桌宠生活不需要联网。")
+        intro.setObjectName("muted")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        self.config_card = QFrame()
+        self.config_card.setObjectName("card")
+        card = QVBoxLayout(self.config_card)
+        card.setContentsMargins(11, 10, 11, 10)
+        heading = QLabel("连接设置 · 仅在本次应用会话有效")
+        heading.setObjectName("status")
+        card.addWidget(heading)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMaximumHeight(275)
+        scroll.setMinimumHeight(130)
+        form_widget = QWidget()
+        form_widget.setObjectName("configFields")
+        form = QFormLayout(form_widget)
+        form.setContentsMargins(1, 1, 1, 1)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.endpoint = QLineEdit()
+        self.endpoint.setPlaceholderText("https://api.example.com/v1")
+        self.endpoint.setMaxLength(600)
+        self.model = QLineEdit()
+        self.model.setPlaceholderText("填写服务商支持的模型名称")
+        self.model.setMaxLength(160)
+        self.key = QLineEdit()
+        self.key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key.setMaxLength(4096)
+        self.key.setPlaceholderText("API 密钥（服务商需要时填写）")
+        form.addRow("API 地址", self.endpoint)
+        form.addRow("模型", self.model)
+        form.addRow("密钥", self.key)
+        tokens = QWidget()
+        token_row = QHBoxLayout(tokens)
+        token_row.setContentsMargins(0, 0, 0, 0)
+        self.max_tokens = QSpinBox()
+        self.max_tokens.setRange(128, 1024)
+        self.max_tokens.setSingleStep(128)
+        self.max_tokens.setValue(512)
+        self.token_field = QComboBox()
+        self.token_field.addItem("max_tokens", "max_tokens")
+        self.token_field.addItem("max_completion_tokens", "max_completion_tokens")
+        token_row.addWidget(self.max_tokens)
+        token_row.addWidget(self.token_field, 1)
+        form.addRow("单次回复上限", tokens)
+        self.share_state = QCheckBox("同时分享少量公开的游戏状态")
+        self.share_weather = QCheckBox("同时分享天气类别、冷热与风况（不含城市/位置）")
+        self.allow_actions = QCheckBox("允许模型提出限定游戏动作（逐次确认）")
+        # Every optional disclosure and action is explicitly opt-in.
+        form.addRow(self.share_state)
+        form.addRow(self.share_weather)
+        form.addRow(self.allow_actions)
+        # If no game handler is wired, only a read-only local inspect is available;
+        # do not advertise other functions without their actual integration.
+        self.allow_actions.setEnabled(action_handler is not None)
+        scroll.setWidget(form_widget)
+        card.addWidget(scroll)
+        notice = QLabel(
+            "连接后，输入的消息、近期对话及你上方勾选的背景会发送给该服务商。"
+            "可能产生 API 费用，服务商也可能保留数据。密钥与历史只驻内存，不写存档、日志或 Git。"
+            "停用/清空会取消待处理请求；取消不能保证服务商不计费。"
+        )
+        notice.setObjectName("muted")
+        notice.setWordWrap(True)
+        card.addWidget(notice)
+        buttons = QHBoxLayout()
+        self.enable_button = QPushButton("启用本次连接")
+        self.enable_button.setObjectName("primary")
+        self.disable_button = QPushButton("停用并清空")
+        self.disable_button.setEnabled(False)
+        self.settings_button = QPushButton("收起设置")
+        buttons.addWidget(self.enable_button, 1)
+        buttons.addWidget(self.disable_button)
+        buttons.addWidget(self.settings_button)
+        card.addLayout(buttons)
+        layout.addWidget(self.config_card)
+
+        summary = QHBoxLayout()
+        self.status_label = QLabel("离线 · 未启用 API")
+        self.status_label.setWordWrap(True)
+        self.status_label.setObjectName("status")
+        self.show_settings = QPushButton("连接设置")
+        self.show_settings.setVisible(False)
+        summary.addWidget(self.status_label, 1)
+        summary.addWidget(self.show_settings)
+        layout.addLayout(summary)
+
+        self.transcript = QPlainTextEdit()
+        self.transcript.setReadOnly(True)
+        self.transcript.setMaximumBlockCount(160)
+        self.transcript.setPlaceholderText("喵~ 先设置你自己的 API，再来聊天吧。")
+        self.transcript.setMinimumHeight(115)
+        layout.addWidget(self.transcript, 1)
+
+        self.proposal_card = QFrame()
+        self.proposal_card.setObjectName("card")
+        proposal_layout = QVBoxLayout(self.proposal_card)
+        proposal_layout.setContentsMargins(8, 8, 8, 8)
+        self.proposal_label = QLabel()
+        self.proposal_label.setWordWrap(True)
+        proposal_layout.addWidget(self.proposal_label)
+        proposal_btns = QHBoxLayout()
+        self.approve_button = QPushButton("确认本次游戏动作")
+        self.approve_button.setObjectName("primary")
+        self.discard_button = QPushButton("暂时不要")
+        proposal_btns.addWidget(self.approve_button, 1)
+        proposal_btns.addWidget(self.discard_button)
+        proposal_layout.addLayout(proposal_btns)
+        self.proposal_card.hide()
+        layout.addWidget(self.proposal_card)
+
+        self.input = QLineEdit()
+        self.input.setMaxLength(MAX_USER_CHARS)
+        self.input.setPlaceholderText("说句话吧……")
+        layout.addWidget(self.input)
+
+        footer = QHBoxLayout()
+        self.clear_button = QPushButton("清空对话")
+        self.cancel_button = QPushButton("取消请求")
+        self.send_button = QPushButton("发送")
+        self.send_button.setObjectName("primary")
+        self.send_button.setEnabled(False)
+        self.cancel_button.setEnabled(False)
+        footer.addWidget(self.clear_button)
+        footer.addWidget(self.cancel_button)
+        footer.addStretch()
+        footer.addWidget(self.send_button)
+        layout.addLayout(footer)
+
+        self.enable_button.clicked.connect(self.enable_connection)
+        self.disable_button.clicked.connect(self.disable_connection)
+        self.settings_button.clicked.connect(lambda: self._set_settings_visible(False))
+        self.show_settings.clicked.connect(lambda: self._set_settings_visible(True))
+        self.send_button.clicked.connect(self.send_current)
+        self.input.returnPressed.connect(self.send_current)
+        self.clear_button.clicked.connect(self.clear_history)
+        self.cancel_button.clicked.connect(self.cancel_request)
+        self.approve_button.clicked.connect(self.confirm_action)
+        self.discard_button.clicked.connect(self.discard_action)
+        self._update_controls()
+
+    def _set_settings_visible(self, visible: bool) -> None:
+        self.config_card.setVisible(visible)
+        self.show_settings.setVisible(not visible)
+
+    def _status(self, text: str, warning: bool = False) -> None:
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.status_label.setText(text)
+        self.status_label.setProperty("warning", warning)
+        self.status_label.style().unpolish(self.status_label)
+        self.status_label.style().polish(self.status_label)
+
+    def _append(self, speaker: str, text: str) -> None:
+        # QPlainTextEdit never interprets provider/user text as HTML or hyperlinks.
+        self.transcript.appendPlainText(f"{speaker}：{text}\n")
+        scrollbar = self.transcript.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
+    def _update_controls(self) -> None:
+        enabled = self._config is not None
+        busy = self._current_id is not None
+        for control in (self.endpoint, self.model, self.key, self.max_tokens,
+                        self.token_field, self.share_state, self.share_weather):
+            control.setEnabled(not enabled)
+        self.allow_actions.setEnabled(not enabled and self._handler is not None)
+        self.enable_button.setEnabled(not enabled)
+        self.disable_button.setEnabled(enabled)
+        self.cancel_button.setEnabled(busy)
+        self.send_button.setEnabled(enabled and not busy)
+        self.input.setEnabled(enabled and not busy)
+        if not enabled:
+            self._status("离线 · 未启用 API")
+
+    @property
+    def active(self) -> bool:
+        return self._config is not None
+
+    def enable_connection(self) -> None:
+        if self._config is not None:
+            return
+        try:
+            config = ChatConfig.from_user(
+                self.endpoint.text(), self.model.text(), self.key.text(),
+                max_tokens=self.max_tokens.value(),
+                token_field=self.token_field.currentData(),
+                share_state=self.share_state.isChecked(),
+                share_weather=self.share_weather.isChecked(),
+                enable_tools=self.allow_actions.isChecked() and self._handler is not None,
+            )
+        except ChatError as e:
+            self._status(str(e), True)
+            return
+        self._config = config
+        # Remove the visible password input; only the ephemeral config keeps it.
+        self.key.clear()
+        self.key.setPlaceholderText("密钥仅本次应用会话有效")
+        self._service.reset()
+        self._update_controls()
+        self._status(f"已启用 · {urlsplit(config.endpoint).hostname} · 等待发送")
+        self._set_settings_visible(False)
+        self.input.setFocus()
+
+    def _stop_request(self) -> None:
+        self._current_id = None
+        self._current_text = ""
+        self._service.cancel(notify=False)
+
+    def _discard(self) -> None:
+        self._gate.discard()
+        self.proposal_card.hide()
+        self.proposal_label.clear()
+
+    def disable_connection(self) -> None:
+        self._stop_request()
+        self._service.reset()
+        self._discard()
+        self._config = None
+        self.key.clear()
+        self.key.setPlaceholderText("API 密钥（服务商需要时填写）")
+        self._history.clear()
+        self.transcript.clear()
+        self.input.clear()
+        self._update_controls()
+        self._set_settings_visible(True)
+
+    def clear_history(self) -> None:
+        self._stop_request()
+        self._discard()
+        self._history.clear()
+        self.transcript.clear()
+        self.input.clear()
+        self._update_controls()
+        if self._config is not None:
+            self._status("对话已清空 · 等待发送")
+
+    def cancel_request(self) -> None:
+        if self._current_id is not None:
+            self._stop_request()
+            self._append("提示", "已取消。服务商可能已经处理本次请求，不会自动重试。")
+        self._update_controls()
+        if self._config is not None:
+            self._status("等待发送")
+
+    def _safe_context(self, config: ChatConfig) -> Mapping | None:
+        if not (config.share_state or config.share_weather) or self._provider is None:
+            return None
+        try:
+            result = self._provider()
+            return result if isinstance(result, Mapping) else None
+        except Exception:
+            # Never expose a provider/callback exception, which may contain private details.
+            self._append("提示", "未能读取游戏背景，本次只发送文字和近期对话。")
+            return None
+
+    def send_current(self) -> None:
+        if not self.isVisible() or self._config is None or self._current_id is not None:
+            return
+        text = self.input.text().strip()
+        if not text:
+            return
+        if time.monotonic() < self._next_send:
+            self._status("发送过快，请稍等一下。", True)
+            return
+        config = self._config
+        self._discard()
+        context = self._safe_context(config)
+        try:
+            rid = self._service.send(config, self._history, text, context)
+        except ChatError as e:
+            self._status(str(e), True)
+            return
+        self._next_send = time.monotonic() + self._min_gap
+        self._current_id, self._current_text = rid, text
+        self._append("你", text)
+        self.input.clear()
+        self._update_controls()
+        self._status("Sundot 正在想话……")
+
+    def _reply(self, request_id: str, response: ChatResponse) -> None:
+        if request_id != self._current_id or self._config is None or not self.isVisible():
+            return
+        text = self._current_text
+        self._current_id = None
+        self._current_text = ""
+        self._append("Sundot", response.text)
+        if response.rejected_tools:
+            self._append("提示", "不支持或不合规的模型操作已被拦截，未调用任何本地功能。")
+        self._history = bounded_history(self._history + [
+            {"role": "user", "content": text},
+            {"role": "assistant", "content": response.text},
+        ])
+        if response.intent and self._config.enable_tools and self._handler is not None:
+            pending = self._gate.propose(request_id, response.intent)
+            if pending is not None:
+                self.proposal_label.setTextFormat(Qt.TextFormat.PlainText)
+                self.proposal_label.setText(
+                    f"Sundot 想要：{pending.intent.label}。\n这是模型提出的建议。"
+                    "确认后才在本地执行一次，不会再向 API 自动发送游戏结果。"
+                )
+                self.proposal_card.show()
+        self._update_controls()
+        self._status(
+            f"等待发送 · 服务商报告本次 {response.token_count} tokens"
+            if response.token_count is not None else "等待发送"
+        )
+
+    def _error(self, request_id: str, text: str) -> None:
+        if request_id != self._current_id:
+            return
+        self._current_id = None
+        self._current_text = ""
+        self._append("提示", text)
+        self._update_controls()
+        if self._config is not None:
+            self._status("请求未完成 · 可手动再试", True)
+
+    def _run_intent(self, action: str, args: dict) -> object:
+        if action == "inspect_pet":
+            if self._provider is None:
+                return {"ok": False, "text": "没有连接游戏状态。"}
+            facts = public_context(self._provider(), share_state=True, share_weather=False)
+            return {"ok": bool(facts), "text": context_text(facts)}
+        if self._handler is None:
+            return {"ok": False, "text": "没有连接本地游戏动作。"}
+        # Only called by the confirmation gate (with revalidated enums).
+        return self._handler(action, args)
+
+    def confirm_action(self) -> None:
+        config, pending = self._config, self._gate.pending
+        if not self.isVisible() or config is None or not config.enable_tools or pending is None:
+            return
+        self.proposal_card.hide()
+        self.proposal_label.clear()
+        result = self._gate.confirm(pending.operation_id, self._run_intent)
+        self._append("本地结果", result["text"])
+        # Never append raw local results to API history or call the model again.
+
+    def discard_action(self) -> None:
+        if self._gate.pending is not None:
+            self._append("提示", "已放下这件小事。没有执行游戏操作。")
+        self._discard()
+
+    def hideEvent(self, event) -> None:
+        if self._current_id is not None:
+            self._append("提示", "聊天窗口关闭，本次请求已取消，不会后台继续发送。")
+        self._stop_request()
+        self._discard()
+        self._update_controls()
+        if self._config is not None:
+            self._status("等待发送")
+        super().hideEvent(event)
+
+    def shutdown(self) -> None:
+        """Called when the owning app quits; discard all process-local data."""
+        self.disable_connection()
+        self.endpoint.clear()
+        self.model.clear()
+        self.close()

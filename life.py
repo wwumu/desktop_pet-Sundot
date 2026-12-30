@@ -10,9 +10,9 @@ from PySide6.QtCore import QRectF, QSize, Qt, QSignalBlocker, QTimer
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QProgressBar,
-    QPushButton, QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
+    QPushButton, QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget, QMessageBox,
 )
-from state import DECOR, LIFE_FOODS, LIFE_ACTIVITIES, LIFE_WEARABLES, LIFE_DECOR_PRICES
+from state import DECOR, FLOWERS, LIFE_FOODS, LIFE_ACTIVITIES, LIFE_WEARABLES, LIFE_DECOR_PRICES
 
 CREAM = "#fff9eb"
 INK = "#59442b"
@@ -215,12 +215,15 @@ class _Icon(QWidget):
 
 class LifeWindow(QDialog):
     """Optional player UI: never opened by the ambient scheduler."""
-    def __init__(self, state, assets: Path, on_action: Callable, on_setting: Callable):
+    def __init__(self, state, assets: Path, on_action: Callable, on_setting: Callable,
+                 *, daily_context=None, on_daily_action=None):
         super().__init__()
         self.state = state
         self.assets = Path(assets)
         self.on_action = on_action
         self.on_setting = on_setting
+        self.daily_context = daily_context
+        self.on_daily_action = on_daily_action
         self.food_rows = {}
         self.activity_rows = {}
         self.wear_rows = {}
@@ -383,8 +386,10 @@ class LifeWindow(QDialog):
         self._section(layout,"把节奏交给你","日常系统只观察自己的游戏状态，不监听电脑上的其他应用，也不会自动弹出窗口。")
         for key,title,desc in (
             ("life_auto","自主进食与日常提示","允许她自己取用零食、给出日常小提示。基础眨眼、坐姿依然保留，散步单独设置。"),
+            ("life_routine","每日作息与生活习惯","按本地时间生成当天的柔和作息，只有空闲时才做生活小事。关闭后仍保留旧版日常、投食和游戏进度。"),
             ("life_bubbles","日常小气泡","关闭后不显示自动日常台词，主动摸头、投食仍有反馈。"),
             ("life_wander","短距离散步","允许空闲时小小移动，默认关闭，避免遮挡其他应用。"),
+            ("life_desk_prop","桌角小花盆","在桌边摆一盆和庭院向日葵同步的装饰小花。不会增加或消耗库存；花开时她可能照看，允许散步时还会走过去。可以随时收起。"),
             ("life_visitors","庭院小访客","花圃里已经见过、环境依然适合的小访客会低频来到桌边。不消耗零钱，也不带来额外收益；安静、隐藏或安排活动时不来。"),
         ):
             card=_card()
@@ -416,8 +421,71 @@ class LifeWindow(QDialog):
         v.addWidget(self.preference)
         v.addWidget(_label("只轻轻改变她空闲时的姿态和小声话题，不会自动安排工作、消费库存或赚取零钱。","muted",wrap=True))
         layout.addWidget(card)
+        if self.daily_context is not None:
+            card=_card()
+            v=QVBoxLayout(card);v.setContentsMargins(12,10,12,10)
+            v.addWidget(_label("今天的小节奏","rowTitle"))
+            self.daily_status=_label("","muted",wrap=True)
+            self.daily_memory=_label("","muted",wrap=True)
+            v.addWidget(self.daily_status)
+            v.addWidget(_label("一点真实的生活记忆","rowTitle"))
+            v.addWidget(self.daily_memory)
+            if self.on_daily_action is not None:
+                row=QHBoxLayout()
+                reset=_button("重置习惯",lambda:self._daily_reset("reset_habits"),secondary=True)
+                clear=_button("清除生活记忆",lambda:self._daily_reset("clear_memories"),secondary=True)
+                row.addWidget(reset);row.addWidget(clear);v.addLayout(row)
+            layout.addWidget(card)
         self._section(layout,"一直都可以休息","隐藏或关闭软件不消耗饱腹。就算零食篮空了，也不会饿死或生病；想陪她时再打开就好。")
         layout.addStretch(1)
+
+    def _daily_reset(self, method: str):
+        label="习惯偏好" if method=="reset_habits" else "生活记忆"
+        if QMessageBox.question(self,"重置生活记录",
+                f"清除这份{label}？不会清除庭院、小游戏或库存进度。") == QMessageBox.StandardButton.Yes:
+            self.on_daily_action(method)
+            self.refresh()
+
+    def _refresh_daily(self):
+        if not self.daily_context or not hasattr(self,"daily_status"):
+            return
+        data=self.daily_context()
+        phases={"dawn":"晨间","morning":"上午","noon":"午间","afternoon":"下午",
+                "dusk":"黄昏","evening":"晚间","night":"夜间"}
+        labels={"read":"绘本","garden":"小花","play":"毛线球","groom":"整理","rest":"休息"}
+        def clock(value):
+            if not isinstance(value,(int,float)):
+                return "随心"
+            m=int(value)
+            return ("次日" if m>=1440 else "")+f"{m%1440//60:02d}:{m%60:02d}"
+        anchors=data.get("anchors",{})
+        topics="、".join(labels.get(k,"日常") for k in data.get("interests",()))
+        if self.state.settings.get("life_routine",True):
+            self.daily_status.setText(
+                f"{phases.get(data.get('phase'),'日常')} · 今天偏好 {topics or '随心日常'}\n"
+                f"柔和作息：起床 {clock(anchors.get('wake'))}，午休 {clock(anchors.get('nap'))}，"
+                f"夜晚安静 {clock(anchors.get('sleep'))}（不是必须完成的任务）")
+        else:
+            self.daily_status.setText("每日作息已关闭，保留旧版基础陪伴。")
+        species={"bee":"蜜蜂","sparrow":"灰雀","butterfly":"蝴蝶","ladybug":"瓢虫","frog":"小蛙","moth":"月白飞蛾"}
+        lines=[]
+        for memory in data.get("memories",())[-4:]:
+            k,val=memory.get("kind"),memory.get("value","")
+            at=str(memory.get("at",""))[:10]
+            if k=="visitor":
+                label="桌边遇见"+species.get(val,"小访客")
+            elif k=="flower":
+                label="发现"+(FLOWERS[val][0] if val in FLOWERS else "小花")
+            elif k=="pet":
+                label={"pat":"被摸摸头","ears":"耳朵互动","tail":"尾巴互动","play":"一起玩耍"}.get(val,"一起陪伴")
+            elif k=="player":
+                label="一起"+labels.get(val,"度过小日子")
+            elif k=="bookmark":
+                label="放下真实书签"
+            else:
+                label="完成了一件小事"
+            lines.append(at+"  "+label)
+        self.daily_memory.setText("\n".join(lines) if lines else "还没有真实的生活记忆，不着急，慢慢积累。")
 
     def _act(self, method: str, *args):
         result=self.on_action(method,*args)
@@ -516,11 +584,12 @@ class LifeWindow(QDialog):
             buy.setEnabled(not owned and coins>=price)
         for key,box in self.controls.items():
             with QSignalBlocker(box):
-                box.setChecked(bool(self.state.settings.get(key,key!="life_wander")))
+                box.setChecked(bool(self.state.settings.get(key,key not in ("life_wander","life_desk_prop"))))
         with QSignalBlocker(self.frequency):
             self.frequency.setCurrentIndex(max(0,self.frequency.findData(self.state.settings.get("life_frequency","normal"))))
         with QSignalBlocker(self.preference):
             self.preference.setCurrentIndex(max(0,self.preference.findData(self.state.settings.get("life_preference","natural"))))
+        self._refresh_daily()
 
     def showEvent(self,event):
         self.refresh()

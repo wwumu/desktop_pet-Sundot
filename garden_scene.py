@@ -6,6 +6,7 @@ interactive props: all plants, decorations and characters are independent layers
 from __future__ import annotations
 
 import math
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
@@ -13,6 +14,8 @@ from PySide6.QtGui import (QBitmap, QColor, QFont, QFontMetrics, QLinearGradient
                           QPainter, QPainterPath, QPen, QPixmap, QRadialGradient,
                           QRegion)
 from PySide6.QtWidgets import QAbstractButton, QPushButton, QWidget, QSizePolicy
+
+from garden_environment import GardenEnvironment, indoor_backdrop, paint_indoor_atmosphere
 
 AA = QPainter.RenderHint.Antialiasing
 SMOOTH = QPainter.RenderHint.SmoothPixmapTransform
@@ -272,6 +275,29 @@ class GardenScene(QWidget):
         self._timer=QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._settle)
+        self._environment = GardenEnvironment()
+        self._environment_cache = {}
+        self._environment_timer = QTimer(self)
+        self._environment_timer.setInterval(145)
+        self._environment_timer.timeout.connect(self.update)
+
+    def set_environment(self, env):
+        if env == self._environment:
+            return
+        self._environment = env
+        self._sync_environment_timer()
+        self.update()
+
+    def _sync_environment_timer(self):
+        if self.isVisible() and self._environment.indoor_moving:
+            if not self._environment_timer.isActive():
+                self._environment_timer.start()
+        else:
+            self._environment_timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_environment_timer()
 
     def sizeHint(self):
         return QSize(530,299)
@@ -328,6 +354,7 @@ class GardenScene(QWidget):
 
     def hideEvent(self,event):
         self._timer.stop()
+        self._environment_timer.stop()
         self._settle()
         super().hideEvent(event)
 
@@ -336,9 +363,26 @@ class GardenScene(QWidget):
         r=self._scene_rect().adjusted(.5,.5,-.5,-.5)
         clip=QPainterPath();clip.addRoundedRect(r,12,12)
         p.setClipPath(clip)
-        self.art.background(p,r)
+        backdrop,variant=indoor_backdrop(ROOT,self._environment,self._environment_cache)
+        if backdrop is None:
+            self.art.background(p,r)
+        else:
+            p.drawPixmap(r,backdrop,QRectF(backdrop.rect()))
+        paint_indoor_atmosphere(p,r,self._environment,variant,time.monotonic())
         w,h=r.width(),r.height()
         ox,oy=r.x(),r.y()
+        if self._environment.follow and self._environment.part in ("evening","night"):
+            # Glow belongs to an actually placed lamp; no new furniture or reward.
+            for tile in self.decor:
+                if tile.info=="lamp":
+                    pos=tile.geometry().center()
+                    center=QPointF(pos.x(),pos.y()-tile.height()*.17)
+                    glow=QRadialGradient(center,max(24,tile.width()*.8))
+                    glow.setColorAt(0.,QColor(255,223,139,102))
+                    glow.setColorAt(.55,QColor(255,220,133,34))
+                    glow.setColorAt(1.,QColor(255,220,133,0))
+                    p.setBrush(glow);p.setPen(Qt.PenStyle.NoPen)
+                    p.drawEllipse(center,tile.width()*.8,tile.width()*.8)
         self.art.pose(p,self.pose,QRectF(ox+w*.73,oy+h*.43,w*.25,h*.52))
         if self._visitor:
             flying=self._visitor in ("bee","butterfly","sparrow","moth")
