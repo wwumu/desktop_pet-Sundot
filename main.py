@@ -65,7 +65,7 @@ def persistent_data_root(install: Path, frozen: bool) -> Path:
     install = Path(install)
     if not frozen:
         return install / "data_v2"
-    if install.name.casefold() == "sundot" and install.parent.name.casefold() in {"dist", "dist_v2", "dist_v2_1"}:
+    if install.name.casefold() == "sundot" and install.parent.name.casefold() in {"dist", "dist_v2", "dist_v2_1", "dist_v3"}:
         project = install.parent.parent
         if (project / "main.py").is_file() and (project / "build.cmd").is_file():
             return project / "data_v2"
@@ -172,6 +172,7 @@ class SundotApp:
         self.panels = {}
         self._garden_sign = None
         self._stopping = False
+        self._ambient_visits = 0
 
         self.icon = app_icon(self.assets)
         self.app.setWindowIcon(self.icon)
@@ -188,6 +189,8 @@ class SundotApp:
             self.tray.activated.connect(self.tray_activated)
             self.tray.show()
         self.menu.aboutToShow.connect(self.sync_menu)
+        self.menu.aboutToShow.connect(lambda: self.pet.set_scene_blocked(True))
+        self.menu.aboutToHide.connect(lambda: QTimer.singleShot(0, self.sync_scene_blocker))
         self.sync_menu()
         self.app.aboutToQuit.connect(self.shutdown)
         # A small transparent desktop companion is the only startup window.
@@ -310,7 +313,14 @@ class SundotApp:
         self.visible_option.setVisible(self.tray is not None)
         self.visible_option.setText("隐藏桌宠" if self.pet.isVisible() else "显示桌宠")
 
+    def sync_scene_blocker(self) -> None:
+        if self._stopping:
+            return
+        self.pet.set_scene_blocked(self.menu.isVisible() or any(
+            panel.isVisible() and not panel.isMinimized() for panel in self.panels.values()))
+
     def open_menu(self, position: QPoint) -> None:
+        self.pet.set_scene_blocked(True)
         self.menu.popup(position)
 
     def tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -427,13 +437,34 @@ class SundotApp:
     def tick_life(self) -> None:
         visible = self.pet.isVisible()
         result = self.state.life_tick(online=visible)
+        self.sync_scene_blocker()
         self.refresh_life(result)
-        if visible and result is not None:
-            # A tiny visitor finishes its short visit before ordinary chatter.
-            # Actual food/activity events and direct clicks can still interrupt.
-            if result.get("event") != "ambient" or not self.pet.is_visitor_active():
-                self.pet.ambient_react(result.get("animation", "idle"), result.get("text", ""))
-            self.state.sync_sleeping(self.pet.is_sleeping())
+        if not visible:
+            return
+        event = result.get("event") if result else None
+        if event and event not in {"ambient", "activity_progress"}:
+            # The state has already settled the real action. Queue the visual
+            # receipt independently of optional desktop vignettes.
+            self.pet.ambient_react(result.get("animation", "idle"), result.get("text", ""),
+                                   meaningful=True)
+        elif event == "activity_progress":
+            self.pet.ambient_react(result.get("animation", "idle"), result.get("text", ""))
+        elif event == "ambient":
+            self._ambient_visits += 1
+            animation = result.get("animation", "idle")
+            # A nap preference influences the sleeping policy, but the old
+            # ambient text hint is never an order to go to sleep immediately.
+            # The occasional remark likewise never interrupts a vignette.
+            remark = self._ambient_visits % 4 == 0 and animation in {"sit", "wave", "happy"}
+            if remark and self.pet.can_idle_comment():
+                self.pet.ambient_react(animation, result.get("text", ""))
+            elif animation == "sleep" and self.state.settings.get("life_preference") == "nap":
+                self.pet.consider_episode(self.state.desktop_context())
+            else:
+                self.pet.consider_episode(self.state.desktop_context(), result)
+        else:
+            self.pet.consider_episode(self.state.desktop_context())
+        self.state.sync_sleeping(self.pet.is_sleeping())
 
     def open_life_tab(self, index: int) -> None:
         self.open_panel("life")
@@ -491,12 +522,15 @@ class SundotApp:
             panel.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
             panel.setWindowIcon(self.icon)
             self.panels[key] = panel
+            if hasattr(panel, "finished"):
+                panel.finished.connect(lambda _=None: QTimer.singleShot(0, self.sync_scene_blocker))
         if key in {"garden", "life"}:
             panel.refresh()
             if key == "garden":
                 self._garden_sign = garden_refresh_signature(self.state.data)
             if key == "life" and self.last_life_result:
                 panel.receive_result(self.last_life_result)
+        self.pet.set_scene_blocked(True)
         if panel.isMinimized():
             panel.showNormal()
         else:
