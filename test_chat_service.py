@@ -120,6 +120,21 @@ class ChatRules(unittest.TestCase):
             self.assertNotIn(fragment, yes)
         self.assertEqual(public_context(context,share_state=False,share_weather=True),{"用户所选城市新鲜天气":"雨"})
 
+    def test_v42_virtual_mood_and_active_toy_do_not_share_journal(self):
+        data = {"mood":"embarrassed", "current_toy":"paper_butterfly",
+                "journal":{"date":"2026-12-30","text":"private journal"},
+                "relationship":{"score":9,"reason":"user private"},
+                "invitation":{"toy":"ball","state":"pending"},
+                "weather":{"fresh":True,"condition":"rain"}}
+        facts = public_context(data, share_state=True, share_weather=False)
+        self.assertEqual(facts, {"当前虚拟桌宠情绪":"有些害羞","正在进行的已接受玩具游戏":"纸蝴蝶"})
+        self.assertEqual(public_context(data, share_state=False, share_weather=False), {})
+        self.assertEqual(public_context(data, share_state=False, share_weather=True),
+                         {"用户所选城市新鲜天气":"雨"})
+        self.assertEqual(public_context({"mood":"private","current_toy":"unknown",
+                                         "invitation":{"toy":"ball","state":"pending"}},
+                                        share_state=True, share_weather=False), {})
+
     def test_sundot_persona_is_game_character_not_real_assistant(self):
         config = ChatConfig.from_user("https://example.com/v1", "mock", "fake-secret")
         payload = build_payload(config, [], "你好")

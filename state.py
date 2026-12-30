@@ -131,7 +131,7 @@ LIFE_SNACK_COOLDOWN = 75.0
 
 SETTINGS = {"size": 1.0, "always_on_top": True, "position": None, "quiet": False,
             "life_auto": True, "life_bubbles": True, "life_frequency": "normal", "life_wander": False,
-            "life_visitors": True, "life_preference": "natural", "life_routine": True, "life_desk_prop": False}
+            "life_visitors": True, "life_preference": "natural", "life_routine": True, "life_desk_prop": False, "life_social": True, "life_invites": True}
 
 
 def _life_default(now: float | None = None) -> dict[str, Any]:
@@ -190,7 +190,7 @@ def _restore(value: dict) -> dict:
     if isinstance(raw, dict):
         d["settings"].update({k: v for k, v in raw.items() if k not in SETTINGS})
         d["settings"]["size"] = _number(raw.get("size"), 1.0, .6, 2.4)
-        for k in ("quiet", "always_on_top", "life_auto", "life_bubbles", "life_wander", "life_visitors", "life_routine", "life_desk_prop"):
+        for k in ("quiet", "always_on_top", "life_auto", "life_bubbles", "life_wander", "life_visitors", "life_routine", "life_desk_prop", "life_social", "life_invites"):
             if isinstance(raw.get(k), bool):
                 d["settings"][k] = raw[k]
         if isinstance(raw.get("life_frequency"), str) and raw["life_frequency"] in LIFE_FREQUENCIES:
@@ -565,7 +565,8 @@ class GameState:
         else:
             line = f"读完一段绘本，收好书签和 {coins} 枚小零钱。"
         result=self._life_response("happy", line, "activity_complete", automatic=automatic)
-        result.update(activity_id=job_id,receipt_id=f"activity:{job_id}:{job['started_at']:.6f}")
+        result.update(activity_id=job_id,receipt_id=f"activity:{job_id}:{job['started_at']:.6f}",
+                      completed_at=job["ends_at"])
         return result
 
     def buy_food(self, food_id: str, quantity: int = 1) -> dict:
@@ -626,7 +627,7 @@ class GameState:
         else:
             line = f"收到{name}！" + self._line("feed", "咔嚓。证据消失了。", "把好味道收藏进肚子里。", "想给院里的小鸟留一点碎屑。")
         result=self._life_response("eat", line, "auto_eat" if automatic else ("food_free" if free else "feed"), automatic=automatic)
-        result.update(food_id=chosen,receipt_id=f"food:{chosen}:{now:.6f}")
+        result.update(food_id=chosen,receipt_id=f"food:{chosen}:{now:.6f}",consumed_at=now)
         return result
 
     def begin_activity(self, activity_id: str, *, now: float | None = None) -> dict:
@@ -641,7 +642,14 @@ class GameState:
         self.life["last_activity_update"] = now
         self._life_save(now)
         line = f"准备{ name }啦！" + ("刚才的小事已经结算。" if prior else "")
-        return self._life_response(animation, line, "activity_start")
+        result=self._life_response(animation, line, "activity_start")
+        if prior is not None:
+            # A new explicit activity may settle an already elapsed one.
+            # Preserve that genuine completion receipt for local journals;
+            # never expose/replay the old dialog or apply its reward twice.
+            result["settled_activity"]={k:prior[k] for k in
+                ("event","ok","activity_id","receipt_id","completed_at")}
+        return result
 
     def cancel_activity(self, *, now: float | None = None) -> dict:
         now = self._life_clock(now)

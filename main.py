@@ -81,7 +81,7 @@ def persistent_data_root(install: Path, frozen: bool) -> Path:
     install = Path(install)
     if not frozen:
         return install / "data_v2"
-    if install.name.casefold() == "sundot" and install.parent.name.casefold() in {"dist", "dist_v2", "dist_v2_1", "dist_v3", "dist_v4", "dist_v4_1"}:
+    if install.name.casefold() == "sundot" and install.parent.name.casefold() in {"dist", "dist_v2", "dist_v2_1", "dist_v3", "dist_v4", "dist_v4_1", "dist_v4_2"}:
         project = install.parent.parent
         if (project / "main.py").is_file() and (project / "build.cmd").is_file():
             return project / "data_v2"
@@ -178,6 +178,7 @@ class SundotApp:
         from pet import PetWindow
         from state import GameState
         from daily_life import DailyLife
+        from daily_journal import DailyJournal
 
         self.app = app
         self.assets = asset_root()
@@ -187,6 +188,11 @@ class SundotApp:
         # Settle completed activities without charging hunger for offline time.
         self.last_life_result = self.state.life_tick(online=False)
         self.daily = DailyLife(data_root / "daily-life.json")
+        self.journal=DailyJournal(data_root)
+        self._social_completed_ids=deque(maxlen=32)
+        # Offline *actual* scheduled completions are legitimate domain
+        # receipts. We never reconstruct guessed activities/flowers.
+        self._journal_receipt(self.last_life_result)
         # Historical progress is a baseline, not a current encounter. Do not
         # create new memories for events that happened during a closed session.
         self._observed_flowers = set(self.state.desktop_context().get("flower_discovered",()))
@@ -207,6 +213,7 @@ class SundotApp:
         self.pet = PetWindow(
             self.assets, self.state.settings, self.perform_action,
             self.open_menu, self.store_position,daily=self.daily,
+            on_journal=self._journal_event,on_social_complete=self._social_completed,
         )
         from weather_service import WeatherController
         self._weather_controller=WeatherController(self.data_root,parent=self.app)
@@ -221,7 +228,7 @@ class SundotApp:
             self.tray.activated.connect(self.tray_activated)
             self.tray.show()
         self.menu.aboutToShow.connect(self.sync_menu)
-        self.menu.aboutToShow.connect(lambda: self.pet.set_scene_blocked(True))
+        self.menu.aboutToShow.connect(self._menu_opened)
         self.menu.aboutToHide.connect(lambda: QTimer.singleShot(0, self.sync_scene_blocker))
         self.sync_menu()
         self.app.aboutToQuit.connect(self.shutdown)
@@ -254,7 +261,16 @@ class SundotApp:
         self.status_action.setEnabled(False)
         menu.addSeparator()
         menu.addAction("摸摸头", lambda: self.perform_action("pat"))
-        menu.addAction("逗她玩", lambda: self.perform_action("play"))
+        toys=menu.addMenu("桌边一起玩")
+        toys.setStyleSheet(MENU_STYLE)
+        self.toy_options={}
+        for toy,label in (("ball","一起推毛线球"),("paper_butterfly","一起玩纸蝴蝶")):
+            self.toy_options[toy]=toys.addAction(label,lambda checked=False,t=toy:self._social_choose(t))
+        toys.addSeparator()
+        self.invite_options={}
+        for choice,label in (("accept","接受 Sundot 的邀请"),("later","等会儿再玩"),("decline","这次不玩啦")):
+            self.invite_options[choice]=toys.addAction(label,lambda checked=False,c=choice:self._social_answer(c))
+        self.stop_toy_option=toys.addAction("先收起玩具",self._social_stop)
         menu.addAction("打个招呼", lambda: self.perform_action("hello"))
         from state import LIFE_FOODS, LIFE_ACTIVITIES
         food = menu.addMenu("投喂小零食")
@@ -277,6 +293,7 @@ class SundotApp:
         activities.addAction("查看活动计划", lambda: self.open_life_tab(1))
         menu.addSeparator()
         menu.addAction("生活小屋", lambda: self.open_panel("life"))
+        menu.addAction("每天的生活日记", lambda: self.open_panel("journal"))
         menu.addAction("向日葵庭院", lambda: self.open_panel("garden"))
         menu.addAction("天气小窗（可选联网）", lambda: self.open_panel("weather"))
         menu.addAction("和 Sundot 聊天（可选 API）", lambda: self.open_panel("chat"))
@@ -304,6 +321,12 @@ class SundotApp:
         self.prop_option = options.addAction("桌角小花盆")
         self.prop_option.setCheckable(True)
         self.prop_option.triggered.connect(lambda checked: self.change_setting("life_desk_prop", checked))
+        self.social_option=options.addAction("情绪与桌边陪玩")
+        self.social_option.setCheckable(True)
+        self.social_option.triggered.connect(lambda checked:self.change_setting("life_social",checked))
+        self.invite_option=options.addAction("主动邀请一起玩")
+        self.invite_option.setCheckable(True)
+        self.invite_option.triggered.connect(lambda checked:self.change_setting("life_invites",checked))
         options.addAction("日常陪伴设置", lambda: self.open_life_tab(3))
         sizes = options.addMenu("桌宠大小")
         sizes.setStyleSheet(MENU_STYLE)
@@ -345,6 +368,17 @@ class SundotApp:
         self.top_option.setChecked(bool(self.state.settings.get("always_on_top", True)))
         self.quiet_option.setChecked(bool(self.state.settings.get("quiet", False)))
         self.prop_option.setChecked(bool(self.state.settings.get("life_desk_prop", False)))
+        self.social_option.setChecked(bool(self.state.settings.get("life_social",True)))
+        self.invite_option.setChecked(bool(self.state.settings.get("life_invites",True)))
+        available=self.pet.social_available()
+        for toy,action in self.toy_options.items():
+            action.setEnabled(toy in available and self.pet.isVisible() and
+                              self.state.settings.get("life_social",True) and not self.state.settings.get("quiet",False))
+        invite=self.pet.social_invite()
+        for action in self.invite_options.values():
+            action.setEnabled(invite is not None)
+            action.setVisible(invite is not None)
+        self.stop_toy_option.setVisible(bool(self.pet._social.active))
         current = self.state.settings.get("size", 1.0)
         best_size = min(self.size_actions, key=lambda size: abs(size - current))
         self.size_actions[best_size].setChecked(True)
@@ -355,11 +389,43 @@ class SundotApp:
     def sync_scene_blocker(self) -> None:
         if self._stopping:
             return
-        self.pet.set_scene_blocked(self.menu.isVisible() or any(
-            panel.isVisible() and not panel.isMinimized() for panel in self.panels.values()))
+        panel_open=any(panel.isVisible() and not panel.isMinimized() for panel in self.panels.values())
+        menu_open=self.menu.isVisible()
+        self.pet.set_scene_blocked(menu_open or panel_open,preserve_invite=menu_open and not panel_open)
+
+    def _menu_opened(self):
+        other=any(panel.isVisible() and not panel.isMinimized() for panel in self.panels.values())
+        self.pet.set_scene_blocked(True,preserve_invite=not other)
+
+    def _social_choose(self,toy):
+        def chosen():
+            self.menu.hide()
+            self.sync_scene_blocker()
+            if not any(p.isVisible() and not p.isMinimized() for p in self.panels.values()):
+                self.pet.start_social_play(toy)
+        QTimer.singleShot(0,chosen)
+
+    def _social_answer(self,choice):
+        invite=self.pet.social_invite()
+        if invite is None:
+            return
+        token=invite.token
+        def answered():
+            self.menu.hide()
+            self.sync_scene_blocker()
+            if not any(p.isVisible() and not p.isMinimized() for p in self.panels.values()):
+                self.pet.social_respond(choice,token)
+        QTimer.singleShot(0,answered)
+
+    def _social_stop(self):
+        def stopped():
+            self.menu.hide()
+            self.sync_scene_blocker()
+            self.pet.stop_social_play()
+        QTimer.singleShot(0,stopped)
 
     def open_menu(self, position: QPoint) -> None:
-        self.pet.set_scene_blocked(True)
+        self._menu_opened()
         self.menu.popup(position)
 
     def tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -369,6 +435,7 @@ class SundotApp:
     def toggle_pet(self) -> None:
         # Mark the interval offline immediately; never charge hidden time.
         result = self.state.life_tick(online=False)
+        self._record_receipt(result)
         if self.pet.isVisible():
             self.pet.hide()
         else:
@@ -642,6 +709,9 @@ class SundotApp:
             # lead. Do not call a single click a preference or export scores.
             if ranked[0][0]>=1.25 and ranked[0][0]-ranked[1][0]>=.25:
                 context["habit"]=ranked[0][1]
+        # Actual ephemeral in-game mood/toy only. The chat service still
+        # applies independent share_state consent; never attach the journal.
+        context.update(self.pet.social_public_context())
         if self._weather_controller is not None and self._weather_controller.enabled:
             view=self.weather_snapshot()
             if view.get("freshness")=="fresh":
@@ -686,7 +756,42 @@ class SundotApp:
             self.daily.clear_memories()
             self._chat_recent_activities.clear()
 
+    def _journal_event(self,kind,item,event_id,*,when=None):
+        if self.journal.record(kind,item,event_id,when=when):
+            panel=getattr(self,"panels",{}).get("journal")
+            if panel is not None and panel.isVisible():
+                panel.refresh()
+
+    def _journal_receipt(self,result):
+        if not isinstance(result,dict) or result.get("ok") is not True:
+            return
+        event_id=result.get("receipt_id")
+        if not isinstance(event_id,str) or not event_id:
+            return
+        if result.get("event") in {"feed","food_free","auto_eat"} and result.get("food_id") in _CHAT_FOODS:
+            self._journal_event("food",result["food_id"],event_id,when=result.get("consumed_at"))
+        elif result.get("event")=="activity_complete" and result.get("activity_id") in _CHAT_ACTIVITIES:
+            # The persisted job's actual due time is the domain completion
+            # time even when the first settlement is on another local day.
+            self._journal_event("activity",result["activity_id"],event_id,when=result.get("completed_at"))
+
+    def _social_completed(self,toy,token):
+        if not isinstance(token,str) or token in self._social_completed_ids or toy not in ("ball","paper_butterfly"):
+            return
+        self._social_completed_ids.append(token)
+        receipt=f"toy:{token}"
+        if self.state.settings.get("life_routine",True):
+            self.daily.record_social_play(toy,event_id=token)
+            self.daily.record_player("play",event_id=receipt)
+            self.daily.record_fact("play",toy,event_id=receipt)
+        self._journal_event("toy",toy,receipt)
+
     def _record_receipt(self,result:dict | None) -> None:
+        if isinstance(result,dict) and result.get("event")=="activity_start":
+            settled=result.get("settled_activity")
+            if isinstance(settled,dict) and settled.get("event")=="activity_complete":
+                self._record_receipt(settled)
+        self._journal_receipt(result)
         if not (result and self.pet.isVisible()):
             return
         if result.get("event")=="activity_complete" and result.get("ok") is True:
@@ -706,9 +811,12 @@ class SundotApp:
         self.pet.update_life(self.state.life, self.state.settings)
         context = self.desktop_context()
         known=set(context.get("flower_discovered",()))
-        if self.pet.isVisible() and self.state.settings.get("life_routine",True):
+        if self.pet.isVisible():
             for newly in sorted(known-self._observed_flowers):
-                self.daily.record_fact("flower",newly,event_id=f"flower-discovered:{newly}")
+                receipt=f"flower-discovered:{newly}"
+                if self.state.settings.get("life_routine",True):
+                    self.daily.record_fact("flower",newly,event_id=receipt)
+                self._journal_event("flower",newly,receipt)
         self._observed_flowers=known
         context.setdefault("discovered_ids", tuple(self.state.data.get("ecology", {}).get("visitors", ())))
         settings = self.state.settings
@@ -830,14 +938,21 @@ class SundotApp:
         # should see the rendered pose, including after hidden/ambient changes.
         if action not in {"idle_sleep", "wake"}:
             self.state.sync_sleeping(self.pet.is_sleeping())
+        touch=self.pet._social_touch_event
+        social_touch=bool(touch and touch[1] is not None and touch[1].enabled)
         if self.state.settings.get("life_routine",True) and action!="idle_sleep" and not self.pet._ambient_callback:
-            key="play" if action=="play" else "pet"
+            # Touching her lower body is still a valid local gesture, not a
+            # completed shared play session. The latter has its own receipt.
+            key="play" if action=="play" and not social_touch else "pet"
             self.daily.record_player(key)
             if action in ("pat","ears","tail","play"):
                 self.daily.record_fact("pet",action)
-            if action=="play":
+            if action=="play" and not social_touch:
                 self.daily.record_fact("play","toy")
-        self.show_reaction(self.state.interact(action), action=action)
+        if action=="nap_touch":
+            self.show_reaction({"animation":"sleep","text":""},action=action)
+        else:
+            self.show_reaction(self.state.interact(action), action=action)
 
     def award(self, game: str, result: dict) -> None:
         if self.state.settings.get("life_routine",True):
@@ -862,6 +977,9 @@ class SundotApp:
                     panel.set_catch_available(find_spec("catchgame") is not None)
                 if hasattr(panel, "set_bouquet_available"):
                     panel.set_bouquet_available(find_spec("bouquet") is not None)
+            elif key == "journal":
+                from journal_panel import JournalPanel
+                panel=JournalPanel(self.journal)
             elif key == "weather":
                 from weather_panel import WeatherPanel
                 panel=WeatherPanel(self._weather_controller)
@@ -926,7 +1044,7 @@ class SundotApp:
         if chat is not None:
             chat.shutdown()
         try:
-            self.state.life_tick(online=False)
+            self._journal_receipt(self.state.life_tick(online=False))
             self.persist()
         except OSError:
             LOG.exception("Could not save on exit.")
@@ -964,6 +1082,8 @@ def smoke_test(app: QApplication, data_root: Path) -> int:
         try:
             assert controller.pet.isVisible(), "the pet did not start"
             assert not controller.panels, "a panel was opened without a request"
+            assert set(controller.pet.social_available()) == {"ball", "paper_butterfly"}, "missing full toy artwork in release"
+            assert controller.journal.path == data_root / "daily-journal.json", "wrong journal data root"
             controller.perform_action("pat")
             controller.perform_action("feed")
             controller.change_setting("quiet", True)
@@ -974,7 +1094,7 @@ def smoke_test(app: QApplication, data_root: Path) -> int:
             controller.toggle_pet()
             assert controller.pet.isVisible()
             from importlib.util import find_spec
-            panels = ("life", "garden", "path", "catch", "chat") + (("bouquet",) if find_spec("bouquet") is not None else ())
+            panels = ("life", "garden", "path", "catch", "chat", "journal") + (("bouquet",) if find_spec("bouquet") is not None else ())
             prior = controller.state.life["foods"]["cookie"]
             assert controller.life_action("buy_food", "cookie", 1)["ok"]
             assert controller.state.life["foods"]["cookie"] == prior + 1

@@ -28,6 +28,9 @@ EARLY = frozenset({"dawn", "morning"})
 LATE = frozenset({"evening", "night"})
 REST_PHASES = frozenset({"dawn", "noon", "afternoon", "evening", "night"})
 HABIT_KEYS = ("read", "garden", "play", "rest")
+SOCIAL_TOYS = ("ball", "paper_butterfly")
+SOCIAL_EVIDENCE_DAYS = 7
+SOCIAL_EVIDENCE_AGE = 14
 WEATHER_PRIMARY = ("storm", "snow", "rain", "drizzle", "fog", "overcast", "partly_cloudy", "clear")
 WEATHER_ALIASES = {
     "sunny": "clear", "sun": "clear", "cloudy": "partly_cloudy",
@@ -336,7 +339,8 @@ def available_behaviors(available):
 
 def _blank(seed=None):
     return dict(schema=SCHEMA, seed=seed or secrets.token_hex(16), max_day="", days={},
-                history=[], memories=[], habits={}, event_ids=[], bookmark=False, last_weather_speech="")
+                history=[], memories=[], habits={}, event_ids=[], bookmark=False, last_weather_speech="",
+                social_budget={}, social_preferences={})
 
 
 class DailyLife:
@@ -422,6 +426,21 @@ class DailyLife:
                     if type(amount) in (int, float) and math.isfinite(amount) and at is not None:
                         out["habits"][k] = {"weight": max(0., min(3., amount)),
                                               "at": at.isoformat(timespec="seconds")}
+            # Optional V4.2 fields: no schema change, no relationship score.
+            budget = raw.get("social_budget")
+            if isinstance(budget, dict):
+                day, count = _valid_date(budget.get("day")), budget.get("shown")
+                if day is not None and type(count) is int:
+                    out["social_budget"] = {"day": day.isoformat(), "shown": max(0,min(4,count))}
+            preferences = raw.get("social_preferences")
+            if isinstance(preferences, dict):
+                for toy in SOCIAL_TOYS:
+                    rows = preferences.get(toy)
+                    if not isinstance(rows,list):
+                        continue
+                    dates = sorted({r for r in rows if _valid_date(r) is not None})
+                    if dates:
+                        out["social_preferences"][toy] = dates[-SOCIAL_EVIDENCE_DAYS:]
             ids = raw.get("event_ids")
             if isinstance(ids, list):
                 out["event_ids"] = list(dict.fromkeys(s for s in ids[-MAX_EVENT_IDS:]
@@ -845,8 +864,72 @@ class DailyLife:
             self._save()
         return True
 
+    def social_budget(self, at=None):
+        """Natural calendar day (not the four-o'clock routine day).
+
+        Read-only. Retain the newest known day if the wall clock goes backwards.
+        """
+        today = self._now(at).date().isoformat()
+        old = self._data["social_budget"]
+        if old and old["day"] >= today:
+            return dict(old)
+        return {"day": today, "shown": 0}
+
+    def record_social_budget(self, budget, *, at=None):
+        """Call only after confirmed invitation display, never on proposal."""
+        if not isinstance(budget, dict):
+            return False
+        day, count = _valid_date(budget.get("day")), budget.get("shown")
+        if day is None or type(count) is not int or not 1 <= count <= 4:
+            return False
+        old = self.social_budget(at)
+        if day.isoformat() != old["day"] or count <= old["shown"]:
+            return False
+        self._data["social_budget"] = {"day":day.isoformat(), "shown":count}
+        self._save()
+        return True
+
+    def social_weights(self, at=None):
+        """At most +0.6 weight after independent positive days, fading to 1."""
+        today = self._now(at).date()
+        result = {}
+        for toy in SOCIAL_TOYS:
+            days = self._data["social_preferences"].get(toy, ())
+            ages = [(today-date.fromisoformat(day)).days for day in days]
+            ages = [age for age in ages if 0 <= age < SOCIAL_EVIDENCE_AGE]
+            # One successful session or one enthusiastic day cannot teach a
+            # habit. Every calendar day gives one observation at most.
+            bonus = min(.6, sum(.2*.82**age for age in ages)) if len(ages)>=2 else 0.
+            result[toy] = round(1.+bonus,4)
+        return result
+
+    def record_social_play(self, toy, *, event_id, at=None):
+        """Actual successful shared play only; no negative or generic play log."""
+        if not isinstance(toy,str) or toy not in SOCIAL_TOYS:
+            return False
+        if not isinstance(event_id,str) or not 1 <= len(event_id) <= 200:
+            return False
+        day = self._now(at).date().isoformat()
+        preferences = self._data["social_preferences"]
+        newest = max((date_ for rows in preferences.values() for date_ in rows), default="")
+        if newest and day < newest:
+            return False
+        # Dedup in existing bounded, hashed event set. No tokens in clear text.
+        if self._known_event("social_play", event_id):
+            return False
+        days = preferences.setdefault(toy, [])
+        changed = day not in days
+        if changed:
+            days.append(day)
+            preferences[toy] = days[-SOCIAL_EVIDENCE_DAYS:]
+        # Keep same-day completion IDs too: they cannot become another day's
+        # evidence after a restart. This still stores only the existing 96 hashes.
+        self._save()
+        return changed
+
     def reset_habits(self):
         self._data["habits"] = {}
+        self._data["social_preferences"] = {}
         self._player_throttle.clear()
         self._save()
 

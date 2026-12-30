@@ -233,6 +233,19 @@ def public_context(value: object, *, share_state: bool, share_weather: bool) -> 
         behavior = value.get("current_behavior")
         if isinstance(behavior, str) and behavior in behavior_names:
             result["正在做的事"] = behavior_names[behavior]
+        # V4.2: current fictional pet mood and an accepted toy round only.
+        # Never expose hypotheses about the player, invitations or journal text.
+        pet_moods = {
+            "neutral":"平静", "pleased":"愉快", "curious":"好奇", "embarrassed":"有些害羞",
+            "annoyed":"略闹别扭", "startled":"有些受惊", "disappointed":"有些失落", "playful":"想玩耍",
+        }
+        mood = value.get("mood")
+        if isinstance(mood, str) and mood in pet_moods:
+            result["当前虚拟桌宠情绪"] = pet_moods[mood]
+        toys = {"ball":"小球", "paper_butterfly":"纸蝴蝶"}
+        toy = value.get("current_toy")
+        if isinstance(toy, str) and toy in toys:
+            result["正在进行的已接受玩具游戏"] = toys[toy]
         event_catalogs = {
             "flower": {"sunflower":"向日葵", "daisy":"奶油雏菊", "violet":"紫罗兰",
                        "poppy":"晚霞罂粟", "bluebell":"铃兰蓝风铃", "moonflower":"月光花"},

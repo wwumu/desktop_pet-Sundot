@@ -7,6 +7,9 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Callable
+from uuid import uuid4
+
+from social_interaction import SocialContext, SocialDirector
 
 from desktop_ecology import (EpisodeDirector, NapRhythm, SPECS, V4_TRIPHASE,
                              WEATHER_RENDERERS, available_episodes, compose_episode,
@@ -65,6 +68,24 @@ _V4_GROUPS.add("episode_sleep_turn")
 for _name in WEATHER_RENDERERS:
     _key = "episode_" + _name
     _SEAT_TIMES[_key] = (240,260,320,270,240,250)
+    _V4_GROUPS.add(_key)
+# New authored groups share the existing registered canvas and 24-color-frame
+# LRU. A toy never enters the choice pool unless its whole strip + prop exist.
+_SOCIAL_MIN = {
+    "social_ball_invite":4,"social_ball_accept":4,"social_ball_return":4,"social_ball_end":4,
+    "social_butterfly_invite":4,"social_butterfly_play":3,"social_butterfly_end":3,
+    "social_invite_disappointed":4,"social_refuse":4,"social_guard":4,
+    "social_read_disturbed":4,"social_sleep_disturbed":4,"social_accept":4,
+}
+_SOCIAL_TOYS = {
+    "ball":("yarn_ball","social_ball_invite","social_ball_accept","social_ball_return","social_ball_end"),
+    "paper_butterfly":("paper_butterfly","social_butterfly_invite","social_accept",
+                       "social_butterfly_play","social_butterfly_end"),
+}
+_SOCIAL_JOURNAL_BEHAVIORS=frozenset(("read","garden","tea","diary","play","groom","groom_tail",
+                                    "roly_poly","fold_paper","mirror","observe","stretch"))
+for _key in _SOCIAL_MIN:
+    _SEAT_TIMES[_key]=(190,220,280,250,220,250)
     _V4_GROUPS.add(_key)
 _ROWS = (
     ("blink", 0, 6, (95, 70, 90, 85, 90, 120)),
@@ -224,14 +245,14 @@ class _Art:
                     break
                 drawings.append(img)
                 paths.append(path)
-            minimum = 1 if action in _V4_GROUPS and not action.startswith("episode_weather_") else 2
+            minimum = _SOCIAL_MIN.get(action,1 if action in _V4_GROUPS and not action.startswith("episode_weather_") else 2)
             if len(drawings)<minimum or any(im.size()!=drawings[0].size() for im in drawings):
                 continue
             if action=="episode_sleep_turn" and (len(drawings)<3 or drawings[0].size()!=QSize(640,640)):
                 continue
             if action in _V4_GROUPS:
                 valid_sizes=(QSize(480,540),QSize(480,640))
-                if action.startswith(("episode_nap_","episode_roly_poly_")) or action=="episode_sleep_turn":
+                if action.startswith(("episode_nap_","episode_roly_poly_")) or action in ("episode_sleep_turn","social_sleep_disturbed"):
                     valid_sizes+=(QSize(640,640),)
                 if drawings[0].size() not in valid_sizes or any(not im.hasAlphaChannel() for im in drawings):
                     continue
@@ -251,7 +272,7 @@ class _Art:
                 # The taller authored movement sheets add 100px above the
                 # seated canvas. Same pixel scale and shoe anchor, now y620.
                 anchor=QRect(104,126,272,494)
-            elif target_size==QSize(640,640) and (action.startswith(("episode_nap_","episode_roly_poly_")) or action=="episode_sleep_turn"):
+            elif target_size==QSize(640,640) and (action.startswith(("episode_nap_","episode_roly_poly_")) or action in ("episode_sleep_turn","social_sleep_disturbed")):
                 # Side-lying drawings may need more transparent horizontal
                 # canvas, but share the same physical scale and floor.
                 anchor=QRect(184,126,272,494)
@@ -279,6 +300,13 @@ class _Art:
             if not im.isNull():
                 im=im.copy(_alpha_bounds(im)).scaled(QSize(192,192),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation)
                 self.ecology_visitors[species]=QPixmap.fromImage(im)
+        self.social_props={}
+        for toy,(filename,*_) in _SOCIAL_TOYS.items():
+            im=QImage(str(directory/"pet"/"social"/(filename+".png")))
+            if not im.isNull() and im.hasAlphaChannel():
+                im=im.copy(_alpha_bounds(im))
+                if not im.isNull():
+                    self.social_props[toy]=(QPixmap.fromImage(im),im.convertToFormat(QImage.Format.Format_Alpha8))
         self.life_props = {}
         self.life_icons={}
         for key in ("cookie","leaf_pin","night_bow"):
@@ -459,7 +487,7 @@ class _QuickPanel(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._timeout=QTimer(self,singleShot=True)
         self._timeout.timeout.connect(self.dismiss)
-        for i,(action,title) in enumerate((("pat","摸摸头"),("feed","给饼干"),("play","逗猫棒"),("hello","打招呼"))):
+        for i,(action,title) in enumerate((("pat","摸摸头"),("feed","给饼干"),("play","陪她玩"),("hello","打招呼"))):
             btn=_QuickButton(action,title,self)
             btn.setGeometry(5+i*57,6,56,50)
             btn.clicked.connect(lambda checked=False,a=action:self.activate(a))
@@ -467,8 +495,11 @@ class _QuickPanel(QWidget):
     def activate(self,action):
         self.dismiss()
         self.pet._user_activity=time.monotonic()
+        if action=="play" and self.pet._life_social and "ball" in self.pet.social_available():
+            self.pet.start_social_play("ball")
+            return
         if self.pet.is_sleeping() and action=="hello":
-            action="wake"
+            action="wake" if self.pet._life_activity!="nap" else "nap_touch"
         self.pet._emit(action)
 
     def dismiss(self):
@@ -641,11 +672,13 @@ class PetWindow(QWidget):
 
     def __init__(self, assets_path: Path, settings: dict,
                  on_action: Callable[[str], None], on_menu: Callable[[QPoint], None],
-                 on_position: Callable[[int, int], None], *, daily=None):
+                 on_position: Callable[[int, int], None], *, daily=None, on_journal=None, on_social_complete=None):
         super().__init__(None)
         self._on_action = on_action
         self._on_menu = on_menu
         self._on_position = on_position
+        self._on_journal=on_journal
+        self._on_social_complete=on_social_complete
         self._scale = 1.0
         self._top = True
         self._quiet = False
@@ -654,6 +687,24 @@ class PetWindow(QWidget):
         self._last_edge = -9999.0
         self._next_seated_glance = 0.0
         self._art = _Art(Path(assets_path))
+        self._life_social=bool(settings.get("life_social",True))
+        self._life_invites=bool(settings.get("life_invites",True))
+        self._social=SocialDirector(available=self.social_available(),budget=daily.social_budget() if daily and hasattr(daily,"social_budget") else None)
+        self._social_stage=None
+        self._social_clip_phase=None
+        self._social_toy=None
+        self._social_token=None
+        self._social_offer_event=None
+        self._social_completion=None
+        self._social_round=0
+        self._social_prop_visible=False
+        self._social_prop_center=QPointF()
+        self._social_menu_open=False
+        self._social_touch_capture=None
+        self._social_touch_event=None
+        self._social_toy_press=None
+        self._social_read_resume=False
+        self._episode_journal_id=None
         self._frame = self._art.home
         self._offset = 0.0
         self._rest = "standing"
@@ -763,6 +814,434 @@ class PetWindow(QWidget):
                 screen.availableGeometryChanged.connect(self._layout_changed)
         self._ready = True
 
+    # ----- V4.2: bounded local social scenes; the director owns acceptance.
+    def social_available(self) -> tuple[str,...]:
+        return tuple(toy for toy,(_file,*groups) in _SOCIAL_TOYS.items()
+                     if toy in self._art.social_props
+                     and all(len(self._art.seat_clips.get(g,()))>=_SOCIAL_MIN[g] for g in groups))
+
+    def social_is_active(self) -> bool:
+        return bool(self._social.active or self._social_stage)
+
+    def social_invite(self):
+        invite=self._social.invitation
+        return invite if invite and invite.shown and self._social_stage=="invite_wait" else None
+
+    def social_menu_session(self):
+        invite=self.social_invite()
+        if invite:
+            return invite
+        if self._social.play and self._social_stage=="play_wait":
+            return self._social.play
+        return None
+
+    def social_public_context(self) -> dict:
+        mood=self._social.mood()
+        result={}
+        if self.isVisible() and mood is not None and self._life_social:
+            result["mood"]=mood.kind
+        if self.isVisible() and self._social.play and self._social_stage in ("play_enter","play_wait","round"):
+            result["current_toy"]=self._social.play.toy
+        return result
+
+    def _social_context(self, *, explicit_menu=False, priority=False):
+        group=self._art.seat_groups.get(self._frame,"")
+        stage="hold" if (group.endswith("_hold") or group in ("read","garden","shop","eat")) else "idle"
+        # Domain state outranks even a visible social animation.
+        if self._life_activity=="nap":
+            busy="nap"
+        elif self.is_sleeping():
+            busy="sleep"
+        elif self._life_activity in ("read","garden","shop"):
+            busy=self._life_activity
+        elif self._clip and (group=="eat" or group.startswith(("episode_snack_","episode_eat_"))):
+            busy="eat"
+        elif self._visitor_layer.active():
+            busy="visitor"
+        elif self._episode_id in WEATHER_RENDERERS:
+            busy="weather"
+        elif self._social_stage is not None:
+            busy="social" if self._social_stage!="emotion" else "other"
+            stage=self._social_stage
+        elif self._episode_id in ("read","garden","play") and stage=="hold":
+            busy=self._episode_id
+        elif (self._clip and group!="idle" and self._frame[0]!=0) or self._wandering or self._episode_id is not None:
+            busy="other"
+        else:
+            busy="idle"
+        # A deliberately opened menu may answer the single shown invitation.
+        # No other panel can silently preserve/accept one.
+        menu_allowed=explicit_menu or (self._social_menu_open and self.social_menu_session() is not None)
+        return SocialContext(
+            visible=self.isVisible(),enabled=self._life_social,quiet=self._quiet,
+            blocked=(self._scene_blocked and not menu_allowed) or self._quick.isVisible(),
+            dragging=self._dragging,holding=self._press is not None and self._social_toy_press is None and not explicit_menu,
+            priority=bool(priority or self._life_hungry or self._ambient_events),
+            busy=busy,stage=stage,
+        )
+
+    def _social_busy_snapshot(self):
+        """Capture what was really on the desktop before an ordinary press."""
+        ctx=self._social_context()
+        # A completed food visual is a genuine receipt already settled. A
+        # touch may express annoyance, never skip or re-execute its inventory.
+        ctx=SocialContext(visible=ctx.visible,enabled=ctx.enabled,quiet=ctx.quiet,
+            blocked=ctx.blocked,dragging=False,holding=False,
+            priority=bool(self._ambient_events) and ctx.busy!="eat",
+            busy=ctx.busy,stage=ctx.stage)
+        return ctx
+
+    def _cancel_social(self, reason="neutral", *, reset_clip=True):
+        if not hasattr(self,"_social"):
+            return
+        self._social.cancel(reason)
+        had_scene=self._social_stage is not None
+        was_clip=self._social_clip_phase is not None
+        self._social_stage=None
+        self._social_clip_phase=None
+        self._social_toy=None
+        self._social_token=None
+        self._social_offer_event=None
+        self._social_completion=None
+        self._social_round=0
+        self._social_prop_visible=False
+        self._social_toy_press=None
+        self._social_menu_open=False
+        if had_scene:
+            if self._bubble.isVisible():
+                self._bubble.dismiss()
+            if reset_clip and (was_clip or not self._clip):
+                self._leave_after_clip=None
+                self._start_clip([])
+            self._sync_desk_prop()
+            self.update()
+
+    def _social_line(self,event):
+        if event and event.line and self._life_bubbles and not self._quiet and self.isVisible():
+            self._bubble.say(event.line)
+
+    def _social_pose(self,name):
+        seq=self._art.seat_clips.get(name,())
+        return list(seq) if name in _SOCIAL_MIN and len(seq)>=_SOCIAL_MIN[name] else []
+
+    def _social_toy_wait_center(self):
+        # Registered original drawing coordinates; this is a local visual
+        # layer inside the existing pet window, not a new input window.
+        return QPointF(110,380) if self._social_toy=="ball" else QPointF(70,237)
+
+    def _social_toy_hand_center(self):
+        return QPointF(215,305) if self._social_toy=="ball" else QPointF(105,235)
+
+    def _social_rect(self) -> QRectF:
+        if not self._social_prop_visible or self._social_toy not in self._art.social_props:
+            return QRectF()
+        pm,_mask=self._art.social_props[self._social_toy]
+        im=self._art.images.get(self._frame)
+        if im is None or im.width()!=480 or im.height()!=540:
+            return QRectF()
+        target=self._target()
+        # Same transform as the original artwork, no character rescaling.
+        ratio=min(76/max(1,pm.width()),76/max(1,pm.height()))
+        w,h=pm.width()*ratio,pm.height()*ratio
+        center=self._social_prop_center
+        kx,ky=target.width()/im.width(),target.height()/im.height()
+        return QRectF(target.x()+(center.x()-w/2)*kx,target.y()+(center.y()-h/2)*ky,w*kx,h*ky)
+
+    def _social_hit(self,point: QPointF, *, ready_only=True) -> bool:
+        if ready_only and self._social_stage not in ("invite_wait","play_wait"):
+            return False
+        rect=self._social_rect()
+        if rect.isEmpty() or not rect.contains(point):
+            return False
+        _pm,mask=self._art.social_props[self._social_toy]
+        x=min(mask.width()-1,max(0,int((point.x()-rect.x())/rect.width()*mask.width())))
+        y=min(mask.height()-1,max(0,int((point.y()-rect.y())/rect.height()*mask.height())))
+        return mask.pixelColor(x,y).alpha()>=24
+
+    def _social_frame_prop(self):
+        phase=self._social_clip_phase
+        group=self._art.seat_groups.get(self._frame,"")
+        if not phase or self._social_toy is None:
+            return
+        waiting=self._social_toy_wait_center()
+        hand=self._social_toy_hand_center()
+        self._social_prop_center=waiting
+        self._social_prop_visible=False
+        if phase in ("invite_enter","manual_enter"):
+            # Last frame of authored placement has empty hands. All earlier
+            # frames depict the held toy themselves; never draw two copies.
+            self._social_prop_visible=self._clip_index==len(self._clip)-1
+        elif phase=="play_enter":
+            self._social_prop_visible=True
+        elif phase=="round":
+            self._social_prop_visible=True
+            # Registered by the actual drawings: ball arrives between
+            # her palms, then is pushed back; paper butterfly follows the
+            # extended fingertip before settling near the waiting hand.
+            # These source coordinates preserve the character's own scale.
+            centers=((110,380),(215,306),(105,326),(110,380)) if self._social_toy=="ball" else ((70,237),(110,257),(70,237))
+            self._social_prop_center=QPointF(*centers[min(self._clip_index,len(centers)-1)])
+        elif phase=="end":
+            # First drawing brings the separate prop back; subsequent
+            # drawings actually hold/put it away and must not double it.
+            self._social_prop_visible=self._clip_index==0 and group.endswith("_end")
+            self._social_prop_center=hand
+
+    def _social_play_clip(self,group,phase):
+        seq=self._social_pose(group)
+        if not seq:
+            self._cancel_social("asset")
+            return False
+        self._social_stage=phase
+        self._rest="sitting"
+        self._glance=None
+        self._leave_after_clip=None
+        self._start_clip(seq,social_phase=phase)
+        self._idle_timer.start(900)
+        return True
+
+    def _social_wait(self, *, inviting):
+        self._social_stage="invite_wait" if inviting else "play_wait"
+        self._social_clip_phase=None
+        self._social_prop_center=self._social_toy_wait_center()
+        self._social_prop_visible=True
+        # Paint the actually registered prop and hit region before confirming
+        # that an invitation has been seen. No budget for missing content.
+        rect=self._social_rect()
+        if rect.isEmpty() or not QRectF(self.rect()).contains(rect) or not self.isVisible():
+            self._cancel_social("asset")
+            return
+        self.repaint()
+        if inviting:
+            event=self._social_offer_event
+            if not event or not self._social.confirm_shown(event.token,self._social_context()):
+                self._cancel_social("invite_not_shown")
+                return
+            if self._daily is not None and hasattr(self._daily,"record_social_budget"):
+                self._daily.record_social_budget(self._social.budget_snapshot())
+            if self._life_bubbles and not self._quiet:
+                name="毛线球" if self._social_toy=="ball" else "纸蝴蝶"
+                self._bubble.say(f"{event.line} 点{name}就一起玩，右键也可以选稍后。")
+        self._idle_timer.start(900)
+
+    def _social_start_event(self,event, *, manual=False):
+        if not event or event.toy not in self.social_available():
+            self._cancel_social("asset")
+            return False
+        self._social_toy,self._social_token=event.toy,event.token
+        _file,invite,accept,_round,_end=_SOCIAL_TOYS[event.toy]
+        if event.kind=="invite":
+            self._social_offer_event=event
+            self._social_prop_visible=False
+            return self._social_play_clip(invite,"invite_enter")
+        if event.kind=="accepted":
+            self._social_offer_event=None
+            self._bubble.dismiss()
+            if self._life_bubbles and not self._quiet:
+                name="毛线球" if event.toy=="ball" else "纸蝴蝶"
+                self._bubble.say(f"{event.line} 等我准备好后点{name}，玩{event.rounds}轮。".strip())
+            return self._social_play_clip(invite if manual else accept,
+                                         "manual_enter" if manual else "play_enter")
+        return False
+
+    def _social_finish_event(self,event):
+        if event is None:
+            return
+        if event.kind=="cancelled":
+            # An interruption/suspend/unknown visibility is neutral. Do NOT
+            # turn an unobserved invitation into blame or an alleged result.
+            self._cancel_social(event.reason or "neutral")
+            return
+        if event.kind not in ("later","declined","timeout","completed"):
+            return
+        self._social_menu_open=False
+        self._bubble.dismiss()
+        self._social_completion=event if event.kind=="completed" else None
+        self._social_offer_event=None
+        self._social_toy=event.toy
+        end=self._social_pose(_SOCIAL_TOYS[event.toy][-1]) if event.toy in _SOCIAL_TOYS else []
+        if event.emotion=="disappointed":
+            end+=self._social_pose("social_invite_disappointed")
+        elif event.kind=="declined" and event.emotion=="annoyed":
+            end+=self._social_pose("social_refuse")
+        if not end:
+            self._cancel_social("asset")
+            return
+        self._social_stage="end"
+        self._rest="sitting"
+        self._social_line(event)
+        self._start_clip(end,social_phase="end")
+        self._idle_timer.start(900)
+
+    def _social_finished_clip(self,phase):
+        if phase=="invite_enter":
+            self._social_wait(inviting=True)
+            return True
+        if phase in ("manual_enter","play_enter"):
+            self._social_wait(inviting=False)
+            return True
+        if phase=="round":
+            event=self._social.round_completed(self._social_token,self._social_round,self._social_context())
+            if event and event.kind=="round":
+                self._social_wait(inviting=False)
+            elif event and event.kind=="completed":
+                self._social_finish_event(event)
+            else:
+                self._social_finish_event(event)
+                if self._social_stage=="round":
+                    self._cancel_social("neutral")
+            return True
+        if phase=="end":
+            completed=self._social_completion
+            self._social_stage=None
+            self._social_prop_visible=False
+            self._social_completion=None
+            self._social_toy=None
+            self._social_token=None
+            self._social_round=0
+            self._settling_until=max(self._settling_until,time.monotonic()+12.)
+            self._sync_desk_prop()
+            if completed is not None and self._on_social_complete:
+                # The final successful round AND visible put-away sequence
+                # both ran. Exactly one real virtual-play receipt.
+                self._on_social_complete(completed.toy,completed.token)
+            return False
+        if phase=="emotion":
+            self._social_stage=None
+            self._sync_desk_prop()
+            return False
+        return False
+
+    def _social_tick(self, *, allow_offer=False):
+        now=time.monotonic()
+        if self._social_menu_open and self.social_menu_session() and now>=self.social_menu_session().deadline:
+            self._cancel_social("panel")
+            return False
+        ctx=self._social_context(priority=(not allow_offer or not self._life_invites) and not self.social_is_active())
+        weights=self._daily.social_weights() if self._daily is not None and hasattr(self._daily,"social_weights") else None
+        event=self._social.tick(ctx,now=now,available=self.social_available(),weights=weights)
+        if event is None:
+            return self.social_is_active()
+        if event.kind=="invite":
+            return self._social_start_event(event)
+        self._social_finish_event(event)
+        return self.social_is_active()
+
+    def social_respond(self,choice,token=None):
+        invite=self.social_invite()
+        if not invite or token not in (None,invite.token):
+            return False
+        event=self._social.respond(invite.token,choice,self._social_context(explicit_menu=True))
+        if event is None:
+            return False
+        if event.kind=="accepted":
+            return self._social_start_event(event)
+        self._social_finish_event(event)
+        return event.kind in ("later","declined")
+
+    def start_social_play(self,toy):
+        if not self._life_social or toy not in self.social_available():
+            return False
+        # An explicit selection may resolve the matching active offer, never
+        # silently restart it or displace a genuine meal/work/nap.
+        invite=self.social_invite()
+        if invite and invite.toy==toy:
+            return self.social_respond("accept",invite.token)
+        ctx=self._social_context(explicit_menu=True)
+        if ctx.busy not in ("idle","social") or ctx.priority or ctx.quiet:
+            if self._life_bubbles and not self._quiet and self.isVisible():
+                self._bubble.say("唔，等我忙完这一小会儿吧。")
+            return False
+        if self.social_is_active():
+            self._cancel_social("operation")
+        event=self._social.start_play(toy,self._social_context(explicit_menu=True))
+        return self._social_start_event(event,manual=True) if event else False
+
+    def stop_social_play(self):
+        invite=self.social_invite()
+        if invite:
+            return self.social_respond("later",invite.token)
+        play=self._social.play
+        if play is None:
+            return False
+        old=self._social.cancel("operation")
+        if old and self.isVisible() and not self._quiet and self._social_toy==old.toy:
+            from dataclasses import replace
+            self._social_finish_event(replace(old,kind="later",line="先收好玩具吧。"))
+        else:
+            self._cancel_social("operation")
+        return bool(old)
+
+    def _social_click_toy(self,token):
+        # A mouse gesture alone is never a completed round. We call the pure
+        # director only after all the corresponding authored frames finish.
+        if token!=self._social_token:
+            return
+        if self._social_stage=="invite_wait":
+            self.social_respond("accept",token)
+        elif self._social_stage=="play_wait" and self._social.play:
+            self._bubble.dismiss()
+            self._social_round=self._social.play.completed+1
+            self._social_play_clip(_SOCIAL_TOYS[self._social_toy][3],"round")
+
+    def _emit_social_touch(self,action,zone,snapshot):
+        event=self._social.decide_touch(zone,snapshot) if snapshot else None
+        self._social_touch_event=(event,snapshot) if snapshot else None
+        try:
+            self._emit(action)
+        finally:
+            self._social_touch_event=None
+            self._social_read_resume=False
+
+    def _social_touch_react(self,event,ctx,action):
+        """Return True when visual response is handled without old duplicate."""
+        if ctx is None or not ctx.enabled:
+            return False
+        if ctx.busy=="eat":
+            # Do not disturb/completely replay a real food receipt. A single
+            # local speech response may occur while its current clip stays.
+            self._social_line(event)
+            return True
+        if event is None:
+            # A rapid repeat was throttled by the director. Preserve an
+            # existing animation, journal and inventory, and don't spam bubbles.
+            return not ctx.quiet and ctx.visible
+        if ctx.quiet:
+            return False
+        group=None
+        if ctx.busy in ("sleep","nap") and self.is_sleeping():
+            if event.emotion in ("annoyed","startled","curious"):
+                group="social_sleep_disturbed"
+            else:
+                self._social_line(event)
+                return True
+        elif ctx.busy=="read" and ctx.stage=="hold" and event.emotion in ("annoyed","startled","curious"):
+            group="social_read_disturbed"
+        elif event.emotion in ("annoyed","startled","embarrassed"):
+            group="social_guard" if event.zone in ("ears","tail") else "social_refuse"
+        elif event.emotion in ("pleased","playful"):
+            group="social_accept"
+        frames=self._social_pose(group) if group else []
+        if (frames and group=="social_read_disturbed" and self._social_read_resume
+                and self._life_activity!="read"):
+            # Actually close the interrupted book before the existing semantic
+            # fresh reopening. An active paid read job keeps its held pose.
+            frames+=list(self._art.seat_clips.get("episode_read_exit",()))
+        if not frames:
+            if event.preserve_scene:
+                self._social_line(event)
+                return True
+            return False
+        self._cancel_social("touch",reset_clip=False)
+        self._social_stage="emotion"
+        self._leave_after_clip=None
+        self._rest="sleep" if ctx.busy in ("sleep","nap") and self.is_sleeping() else "sitting"
+        self._glance=None
+        self._direct_until=time.monotonic()+1.5
+        self._start_clip(frames,social_phase="emotion")
+        self._social_line(event)
+        return True
+
     def _flags(self) -> Qt.WindowType:
         flags = _WINDOW.Tool | _WINDOW.FramelessWindowHint | _WINDOW.WindowDoesNotAcceptFocus
         return flags | _WINDOW.WindowStaysOnTopHint if self._top else flags
@@ -780,6 +1259,12 @@ class PetWindow(QWidget):
             scale = 1.0
         self._scale = min(2.0, max(0.55, scale))
         self._quiet = bool(settings.get("quiet", self._quiet))
+        self._life_social=bool(settings.get("life_social",self._life_social))
+        self._life_invites=bool(settings.get("life_invites",self._life_invites))
+        if not self._life_invites and self._social.invitation:
+            self._cancel_social("disabled")
+        if self._quiet or not self._life_social:
+            self._cancel_social("quiet" if self._quiet else "disabled")
         self._life_bubbles = bool(settings.get("life_bubbles", self._life_bubbles))
         if not self._life_bubbles or self._quiet:
             self._dismiss_weather_line()
@@ -795,6 +1280,8 @@ class PetWindow(QWidget):
         self._apply_visitor_settings(settings)
         geometry_changed = (round(_SIZE.width() * self._scale) != old_size.width() or
                             old_top != bool(settings.get("always_on_top", self._top)))
+        if geometry_changed:
+            self._cancel_social("operation")
         if self._quiet or geometry_changed:
             self._cancel_visitor()
         if self._quiet or not self._life_auto or geometry_changed or old_routine!=self._life_routine:
@@ -899,7 +1386,7 @@ class PetWindow(QWidget):
         if not hasattr(self,"_desk_prop"):
             return
         hidden=(not self._life_desk_prop or self._quiet or not self.isVisible() or
-                self._scene_blocked or self._dragging or not self._desk_prop.available())
+                self._scene_blocked or self._dragging or self.social_is_active() or not self._desk_prop.available())
         using=self._prop_use_range
         if using is not None and using[0]<=self._clip_index<using[1]:
             hidden=True
@@ -947,6 +1434,7 @@ class PetWindow(QWidget):
         return arrive+sequence+leave,positions,(len(arrive)+1,len(arrive)+len(sequence)-1)
 
     def reset_position(self) -> None:
+        self._cancel_social("operation")
         self.cancel_episode()
         self._cancel_visitor()
         self._stop_wander()
@@ -969,6 +1457,7 @@ class PetWindow(QWidget):
         self._layout_changed()
 
     def _layout_changed(self, *args) -> None:
+        self._cancel_social("operation")
         self._cancel_visitor()
         self.cancel_episode()
         self._episode_director.suppress()
@@ -984,6 +1473,9 @@ class PetWindow(QWidget):
         self._sync_desk_prop()
 
     def hideEvent(self, event) -> None:
+        self._cancel_social("hidden",reset_clip=False)
+        self._social_touch_capture=None
+        self._social_read_resume=False
         self._idle_timer.stop()
         self._frame_timer.stop()
         self._spark_timer.stop()
@@ -1046,9 +1538,13 @@ class PetWindow(QWidget):
 
     def show_quick_actions(self) -> None:
         """Explicit quick-action palette; callable from a tray/menu too."""
+        self._cancel_social("panel")
+        self._social_touch_capture=None
+        self._social_read_resume=False
         self._cancel_visitor()
         self.cancel_episode()
         self._stop_wander()
+        self._episode_director.cancel()
         self._episode_director.suppress()
         self._bubble.dismiss()
         self._quick.open()
@@ -1061,6 +1557,12 @@ class PetWindow(QWidget):
     def update_life(self, life: dict, settings: dict | None = None) -> None:
         """Mirror the life controller visually; never change inventory or saves."""
         if settings is not None:
+            self._life_social=bool(settings.get("life_social",self._life_social))
+            self._life_invites=bool(settings.get("life_invites",self._life_invites))
+            if not self._life_invites and self._social.invitation:
+                self._cancel_social("disabled")
+            if not self._life_social:
+                self._cancel_social("disabled")
             self._life_bubbles = bool(settings.get("life_bubbles", self._life_bubbles))
             self._life_auto = bool(settings.get("life_auto", self._life_auto))
             routine = bool(settings.get("life_routine", self._life_routine))
@@ -1083,6 +1585,7 @@ class PetWindow(QWidget):
             changed_activity=activity!=old_activity
             self._life_activity,self._life_wearable,self._life_hungry=activity,wearable,hungry
             if changed_activity or hungry:
+                self._cancel_social("receipt" if hungry else "operation")
                 self.cancel_episode()
             if changed_activity and old_activity == "nap" and self.is_sleeping():
                 # A real arranged nap ends when its domain timer settles,
@@ -1255,8 +1758,12 @@ class PetWindow(QWidget):
         if not self._clip and not self._dragging and self._press is None:
             self._return_to_rest()
         if finished:
-            if self._daily is not None and self._life_routine and species:
-                self._daily.record_fact("visitor",species,event_id=f"visit:{species}:{time.time():.6f}")
+            if species:
+                receipt=f"visit:{species}:{uuid4().hex}"
+                if self._daily is not None and self._life_routine:
+                    self._daily.record_fact("visitor",species,event_id=receipt)
+                if self._on_journal:
+                    self._on_journal("visitor",species,receipt)
             now = time.monotonic()
             self._settling_until = max(self._settling_until, now + 10.)
             self._next_caper = max(self._next_caper, now + 25.)
@@ -1284,9 +1791,19 @@ class PetWindow(QWidget):
         bounds=(8,18) if self._life_frequency=="lively" else (23,38) if self._life_frequency=="quiet" else (12,25)
         return random.uniform(*bounds)
 
-    def set_scene_blocked(self, blocked: bool) -> None:
-        """Menus/panels are explicit interaction, not an invitation to idle."""
+    def set_scene_blocked(self, blocked: bool, *, preserve_invite=False) -> None:
+        """Only the explicit pet menu can answer the shown invitation."""
         blocked = bool(blocked)
+        preserve=bool(blocked and preserve_invite and self.social_menu_session())
+        previously_menu=self._social_menu_open
+        self._social_menu_open=preserve
+        if blocked and not preserve:
+            self._cancel_social("panel")
+        elif previously_menu and not blocked and self.social_menu_session():
+            # The menu closed without a response selection. Allow a queued
+            # explicit QAction first; otherwise cancel neutrally.
+            token=self.social_menu_session().token
+            QTimer.singleShot(180,lambda: self._cancel_menu_invite(token))
         if self._scene_blocked == blocked:
             return
         self._scene_blocked = blocked
@@ -1299,10 +1816,15 @@ class PetWindow(QWidget):
             self._ambient_timer.start(100)
         self._sync_desk_prop()
 
+    def _cancel_menu_invite(self,token):
+        session=self.social_menu_session()
+        if session and session.token==token and not self._social_menu_open:
+            self._cancel_social("neutral")
+
     def can_idle_comment(self) -> bool:
         now = time.monotonic()
         return bool(self.isVisible() and self._life_auto and not self._quiet and not self._scene_blocked
-                    and not self._life_activity and not self._life_hungry and not self.is_sleeping()
+                    and not self.social_is_active() and not self._life_activity and not self._life_hungry and not self.is_sleeping()
                     and not self._clip and not self._wandering and not self._dragging and self._press is None
                     and not self._visitor_layer.active() and not self._bubble.isVisible()
                     and not self._quick.isVisible() and self._ambient_pending is None
@@ -1314,7 +1836,7 @@ class PetWindow(QWidget):
         now = time.monotonic()
         self.update_weather_tags(context.get("weather_tags",()))
         allowed = self.isVisible() and self._life_auto and not self._quiet and not self._scene_blocked
-        possible = (allowed and not self._life_activity and not self._life_hungry
+        possible = (allowed and not self.social_is_active() and not self._life_activity and not self._life_hungry
                     and not self.is_sleeping() and not self._dragging and self._press is None
                     and not self._clip and not self._wandering and not self._visitor_layer.active()
                     and not self._bubble.isVisible() and not self._quick.isVisible()
@@ -1353,6 +1875,7 @@ class PetWindow(QWidget):
         if plan.name=="garden":
             sequence,positions,prop_use=self._prop_scene(sequence)
         self._start_clip(sequence, episode_id=plan.name, positions=positions, prop_use=prop_use)
+        self._episode_journal_id=f"episode:{plan.name}:{uuid4().hex}"
         self._weather_line_pending=plan.spec if plan.name in WEATHER_RENDERERS else None
         self._nap_not_before = max(self._nap_not_before,
                                    now + sum(d for _, d, _ in sequence) / 1000 + 15.)
@@ -1383,7 +1906,7 @@ class PetWindow(QWidget):
         """True life events outrank purely visual vignettes, never repeat rewards."""
         if not self.isVisible():
             return
-        if not meaningful and (self._episode_id is not None or self._visitor_layer.active()):
+        if not meaningful and (self.social_is_active() or self._episode_id is not None or self._visitor_layer.active()):
             return
         meta = dict(receipt or {})
         receipt_id=meta.get("receipt_id")
@@ -1394,6 +1917,7 @@ class PetWindow(QWidget):
         self._cancel_visitor()
         now = time.monotonic()
         if meaningful:
+            self._cancel_social("receipt")
             self.cancel_episode(resume_read=meta.get("event")=="auto_eat")
             # Bounded visual receipts cross no real resource boundary.
             self._ambient_events = self._ambient_events[-3:] + [(str(animation), str(text), now + 45.,meta)]
@@ -1635,9 +2159,15 @@ class PetWindow(QWidget):
         self.update()
 
     def _start_clip(self, sequence, repeat: bool = False, *, episode_id: str | None = None,
-                    positions=None, prop_use=None) -> None:
+                    positions=None, prop_use=None, social_phase=None) -> None:
+        if social_phase is None and self.social_is_active():
+            self._cancel_social("operation",reset_clip=False)
+        self._social_clip_phase=social_phase
         if self._episode_id is not None and episode_id != self._episode_id:
             self._episode_director.cancel()
+            self._episode_journal_id=None
+        if episode_id is None:
+            self._episode_journal_id=None
         self._episode_id = episode_id
         if episode_id not in WEATHER_RENDERERS:
             self._weather_line_pending=None
@@ -1658,6 +2188,7 @@ class PetWindow(QWidget):
         # The authored image is decoded before starting the frame's display
         # duration; a cold cache cannot silently shorten the held pose.
         self._art.pixmaps.get(self._frame)
+        self._social_frame_prop()
         if self._scene_positions is not None:
             self.move(self._scene_positions[self._clip_index])
         elif self._wandering:
@@ -1699,11 +2230,19 @@ class PetWindow(QWidget):
             self._scene_positions=None
             self._prop_use_range=None
             self._sync_desk_prop()
+            phase=self._social_clip_phase
+            self._social_clip_phase=None
+            if phase and self._social_finished_clip(phase):
+                return
             finished_episode = self._episode_id
             self._episode_id = None
             if finished_episode is not None:
                 now = time.monotonic()
                 self._episode_director.finished(now=now)
+                if (finished_episode in _SOCIAL_JOURNAL_BEHAVIORS and self._episode_journal_id
+                        and self._on_journal):
+                    self._on_journal("behavior",finished_episode,self._episode_journal_id)
+                self._episode_journal_id=None
                 self._settling_until = max(self._settling_until, now + 12.)
                 self._next_caper = max(self._next_caper, now + 35.)
                 self._nap_not_before = max(self._nap_not_before, now + 15.)
@@ -1750,7 +2289,14 @@ class PetWindow(QWidget):
         """Show a discrete expression; silence unsolicited speech by default."""
         if not self.isVisible() or self._dragging:
             return
+        if self._social_touch_event is not None:
+            event,snapshot=self._social_touch_event
+            if self._social_touch_react(event,snapshot,action or self._active_action):
+                return
+            if event is not None:
+                text=event.line
         if not self._ambient_callback:
+            self._cancel_social("operation")
             self._cancel_visitor()
             self.cancel_episode()
             self._episode_director.suppress()
@@ -1820,17 +2366,25 @@ class PetWindow(QWidget):
             return
         now = time.monotonic()
         elapsed = now - self._user_activity
+        if self.social_is_active():
+            self._social_tick()
+            if self.social_is_active():
+                self._idle_timer.start(950)
+                return
         if self._visitor_layer.active():
             if not self._visitor_allowed():
                 self._cancel_visitor()
             else:
+                self._social_tick(allow_offer=False)
                 self._idle_timer.start(1200)
                 return
         if (self._press is not None or self._clip or self._bubble.isVisible() or self._quick.isVisible()
                 or self._scene_blocked or self._ambient_events):
+            self._social_tick(allow_offer=False)
             self._idle_timer.start(1300)
             return
         if self._maybe_visitor(now,elapsed):
+            self._social_tick(allow_offer=False)
             self._idle_timer.start(1200)
             return
         if self._natural_nap_due(now, elapsed):
@@ -1840,6 +2394,10 @@ class PetWindow(QWidget):
             # The synchronous state receipt may reset to sleep pose; run the
             # actual lie-down once, after the domain has mirrored its state.
             self._show_nap_entry(new_nap)
+            self._social_tick(allow_offer=False)
+        elif self._social_tick(allow_offer=self._life_auto and self.can_idle_comment()):
+            self._idle_timer.start(950)
+            return
         elif self.is_sleeping():
             if not self._quiet and self._life_activity!="nap" and now >= self._nap_until:
                 # No speech/action callback here: an automatic wake is just a
@@ -1929,6 +2487,10 @@ class PetWindow(QWidget):
         self.update()
 
     def _zone(self, point: QPointF) -> str | None:
+        if self._social_hit(point):
+            return "social_toy"
+        if self._social_hit(point,ready_only=False):
+            return "social_toy_moving"
         rect = self._target()
         if not rect.contains(point):
             return None
@@ -1955,7 +2517,7 @@ class PetWindow(QWidget):
         return "pat" if by < .66 else "play"
 
     def _look(self, point: QPointF) -> None:
-        if self._clip or self._visitor_layer.active():
+        if self.social_is_active() or self._clip or self._visitor_layer.active():
             return
         if self._rest == "sitting" and not self._quiet:
             now = time.monotonic()
@@ -1988,7 +2550,7 @@ class PetWindow(QWidget):
         if not self._dragging:
             self.unsetCursor()
             self._glance = None
-            if not self._clip and not self._visitor_layer.active():
+            if not self.social_is_active() and not self._clip and not self._visitor_layer.active():
                 self._return_to_rest()
         super().leaveEvent(event)
 
@@ -1997,10 +2559,38 @@ class PetWindow(QWidget):
         if zone is None:
             event.ignore()
             return
+        button=event.button()
+        if zone=="social_toy_moving" and button==_MOUSE.LeftButton:
+            # Rapid taps on the visible in-flight toy do not complete extra
+            # rounds, accidentally count as touching her, or move the pet.
+            event.accept()
+            return
+        if zone=="social_toy" and button==_MOUSE.LeftButton:
+            self._social_toy_press=(self._social_token,event.globalPosition().toPoint(),time.monotonic(),True)
+            self._press=event.globalPosition().toPoint()
+            self._press_zone=zone
+            self._dragging=False
+            self._hold_triggered=False
+            self._social_touch_capture=None
+            self._user_activity=time.monotonic()
+            event.accept()
+            return
+        # Capture the exact busy/held-art state before existing consequences.
+        # No mood or relationship changes on press alone.
+        if button==_MOUSE.LeftButton:
+            self._social_touch_capture=self._social_busy_snapshot()
+            group=self._art.seat_groups.get(self._frame,"")
+            self._social_read_resume=(self._episode_id=="read" and group in ("read","episode_read_hold")
+                                      and self._life_social)
+            if self._social_stage!="emotion":
+                self._cancel_social("touch")
+        elif not (button==_MOUSE.RightButton and self.social_menu_session()):
+            self._cancel_social("operation")
         self._cancel_visitor()
-        self.cancel_episode()
-        self._episode_director.suppress()
-        if event.button() == _MOUSE.LeftButton:
+        self.cancel_episode(resume_read=self._social_read_resume)
+        if not self._social_read_resume:
+            self._episode_director.suppress()
+        if button == _MOUSE.LeftButton:
             self._stop_wander()
             self._quick.dismiss()
             self._hold_triggered = False
@@ -2029,10 +2619,22 @@ class PetWindow(QWidget):
 
     def mouseMoveEvent(self, event) -> None:
         g = event.globalPosition().toPoint()
+        if self._press is not None and getattr(self,"_press_zone","")=="social_toy":
+            if self._social_toy_press is not None:
+                token,start,when,valid=self._social_toy_press
+                self._social_toy_press=(token,start,when,valid and
+                                        (g-start).manhattanLength()<max(6,QApplication.startDragDistance()))
+            # Moving a clicked toy never drags the desktop/window.
+            event.accept()
+            return
         if self._press is not None and event.buttons() & _MOUSE.LeftButton:
             delta = g - self._press
             if self._dragging or delta.manhattanLength() >= max(6, QApplication.startDragDistance()):
                 if not self._dragging:
+                    self._cancel_social("drag")
+                    self._social_touch_capture=None
+                    self._social_read_resume=False
+                    self._episode_director.suppress()
                     self._hold_timer.stop()
                     self._hold_triggered = False
                     self._quick.dismiss()
@@ -2066,6 +2668,20 @@ class PetWindow(QWidget):
             event.ignore()
             return
         dragging, zone = self._dragging, self._press_zone
+        if zone=="social_toy":
+            pressed=self._social_toy_press
+            self._social_toy_press=None
+            self._press=None
+            self._hold_timer.stop()
+            self._dragging=False
+            self._user_activity=time.monotonic()
+            if (pressed and pressed[3] and time.monotonic()-pressed[2]<=1.2
+                    and self._social_hit(event.position())):
+                self._social_click_toy(pressed[0])
+            event.accept()
+            return
+        snapshot=self._social_touch_capture
+        self._social_touch_capture=None
         held = self._hold_triggered
         self._hold_timer.stop()
         self._hold_triggered = False
@@ -2073,6 +2689,8 @@ class PetWindow(QWidget):
         self._dragging = False
         self._user_activity = time.monotonic()
         if held and not dragging:
+            self._social_read_resume=False
+            self._episode_director.suppress()
             event.accept()
             return
         if dragging:
@@ -2095,18 +2713,34 @@ class PetWindow(QWidget):
                 if at_edge and self._user_activity - self._last_edge > 13:
                     self._last_edge = self._user_activity
                     self._emit("drag_edge")
+        elif self._life_activity=="nap":
+            # Arranged naps are real domain jobs. A poke never implicitly
+            # wakes/cancels/settles them; the explicit activity cancel does.
+            self._emit_social_touch("pat" if zone=="pat" else "nap_touch",zone,snapshot)
         elif self._rest == "sleep":
             if zone in ("pat", "ears"):
-                self._emit("pat")
+                self._emit_social_touch("pat",zone,snapshot)
             else:
                 self._rest = "standing"
                 self._return_to_rest()
-                self._emit("wake")
+                self._emit_social_touch("wake",zone,snapshot)
         else:
-            self._emit(zone)
+            self._emit_social_touch(zone,zone,snapshot)
         event.accept()
 
     def event(self, event) -> bool:
+        if event.type()==QEvent.Type.UngrabMouse and getattr(self,"_press_zone","")=="social_toy":
+            self._social_toy_press=None
+            self._press=None
+        elif (event.type()==QEvent.Type.UngrabMouse and getattr(self,"_press",None) is not None
+              and not getattr(self,"_dragging",False)):
+            # A lost grab has no valid release and must not teach a habit or
+            # leave the idle state permanently held.
+            self._hold_timer.stop()
+            self._press=None
+            self._social_touch_capture=None
+            self._social_read_resume=False
+            self._episode_director.suppress()
         if event.type() == QEvent.Type.UngrabMouse and getattr(self, "_dragging", False):
             self._hold_timer.stop()
             self._press = None
@@ -2182,8 +2816,11 @@ class PetWindow(QWidget):
     def _life_prop(self,p):
         activity=self._life_activity
         desired=_LIFE_POSES.get(activity if activity else "hungry" if self._life_hungry else "")
-        # Full-body activity poses already hold their prop.
+        # Authored social scenes can already hold their own prop/book.
         animation_group=self._art.seat_groups.get(self._frame)
+        if isinstance(animation_group,str) and animation_group.startswith("social_"):
+            return
+        # Full-body activity poses already hold their prop.
         if desired is not None and (self._frame==desired or animation_group==(activity or "hungry")):
             return
         # Little props occupy a margin near her feet, never a window or panel.
@@ -2261,6 +2898,13 @@ class PetWindow(QWidget):
             p.drawEllipse(QPointF(78, 85), 3, 4)
             p.drawEllipse(QPointF(96, 85), 3, 4)
             p.restore()
+        # A real local toy layered directly into the same pet's artwork.
+        # No independent interactive overlay: default transparent areas stay
+        # transparent, actual toy pixels are the only extra hit region.
+        prop=self._social_rect()
+        if not prop.isEmpty():
+            pm,_mask=self._art.social_props[self._social_toy]
+            p.drawPixmap(prop,pm,QRectF(pm.rect()))
         p.scale(self._scale, self._scale)
         self._wardrobe(p)
         self._life_prop(p)
