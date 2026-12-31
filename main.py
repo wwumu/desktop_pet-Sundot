@@ -81,7 +81,7 @@ def persistent_data_root(install: Path, frozen: bool) -> Path:
     install = Path(install)
     if not frozen:
         return install / "data_v2"
-    if install.name.casefold() == "sundot" and install.parent.name.casefold() in {"dist", "dist_v2", "dist_v2_1", "dist_v3", "dist_v4", "dist_v4_1", "dist_v4_2", "dist_v4_2_1", "dist_v4_2_2", "dist_v4_3"}:
+    if install.name.casefold() == "sundot" and install.parent.name.casefold() in {"dist", "dist_v2", "dist_v2_1", "dist_v3", "dist_v4", "dist_v4_1", "dist_v4_2", "dist_v4_2_1", "dist_v4_2_2", "dist_v4_3", "dist_v4_4"}:
         project = install.parent.parent
         if (project / "main.py").is_file() and (project / "build.cmd").is_file():
             return project / "data_v2"
