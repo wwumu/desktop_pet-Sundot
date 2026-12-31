@@ -21,6 +21,8 @@ from uuid import uuid4
 
 from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
 
+from state import life_is_hungry
+
 MAX_USER_CHARS = 1800
 MAX_REPLY_CHARS = 2400
 # Profile budgets describe completed question/answer pairs, not the new input,
@@ -203,7 +205,7 @@ def public_context(value: object, *, share_state: bool, share_weather: bool) -> 
     if share_state:
         fullness = _number(value.get("fullness"))
         if fullness is not None and 0. <= fullness <= 100.:
-            result["饱腹感"] = "饿了" if fullness < 53 else ("有点饱" if fullness < 85 else "吃饱了")
+            result["饱腹感"] = "饿了" if life_is_hungry(fullness) else ("有点饱" if fullness < 85 else "吃饱了")
         activity = value.get("activity")
         if isinstance(activity, Mapping):
             activity = activity.get("id")

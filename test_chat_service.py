@@ -93,6 +93,18 @@ class ChatRules(unittest.TestCase):
         with self.assertRaises(ChatError):
             build_payload(yes, [], "我的密钥 fake-secret", raw)
 
+    def test_shared_fullness_matches_game_hunger_boundary(self):
+        for fullness, expected in ((52.99, "饿了"), (53, "饿了"), (53.01, "有点饱")):
+            with self.subTest(fullness=fullness):
+                data = {"fullness": fullness}
+                self.assertEqual(
+                    public_context(data, share_state=True, share_weather=False),
+                    {"饱腹感": expected},
+                )
+                self.assertEqual(
+                    public_context(data, share_state=False, share_weather=False), {}
+                )
+
     def test_memory_growth_and_game_facts_strict_separate_opt_in(self):
         context = {"day_phase":"dusk", "current_behavior":"read", "habit":"garden",
                    "recent_game_events":[{"kind":"visitor","id":"bee"}, {"kind":"flower","id":"sunflower"},
