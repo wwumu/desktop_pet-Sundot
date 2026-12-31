@@ -411,7 +411,16 @@ class ThreadWeatherTransport(QObject):
 
         timer.timeout.connect(lambda: cancel(timeout=True))
         timer.start(REQUEST_TIMEOUT_MS)
-        threading.Thread(target=work, name="SundotWeather", daemon=True).start()
+        try:
+            threading.Thread(target=work, name="SundotWeather", daemon=True).start()
+        except (RuntimeError, OSError):
+            # No worker will emit a terminal result. Reserve nothing while
+            # keeping failure notification asynchronous and cancellable.
+            self._workers.discard(seq)
+            self._pending.pop(seq, None)
+            timer.stop()
+            timer.deleteLater()
+            QTimer.singleShot(0, self, lambda: None if cancelled.is_set() else done(None, "worker_start"))
         return cancel
 
 
@@ -422,6 +431,7 @@ ERROR_LABELS = {
     "invalid": "天气服务返回无法识别的数据。",
     "too_large": "天气服务响应过大，已取消。",
     "busy": "天气后台任务繁忙，稍后再试。",
+    "worker_start": "无法启动天气后台任务，已按间隔重试。",
 }
 SEARCH_ERROR_LABELS = {
     "network": "城市查询连接失败，请检查网络后重试。",
@@ -430,6 +440,7 @@ SEARCH_ERROR_LABELS = {
     "invalid": "城市查询返回无法识别的数据。",
     "too_large": "城市查询响应过大，已取消。",
     "busy": "天气后台任务繁忙，稍后再试。",
+    "worker_start": "无法启动城市查询任务，请稍后重试。",
 }
 
 class WeatherController(QObject):

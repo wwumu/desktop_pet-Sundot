@@ -732,6 +732,14 @@ class SundotApp(QObject):
                     context["weather"]=weather
         return context
 
+    def _chat_activity_identity(self) -> str | None:
+        # New and restored activities carry a stable receipt ID so adjusting
+        # wall-clock deadlines doesn't invalidate the same task's proposal.
+        job = self.state.life.get("activity")
+        if not isinstance(job, dict):
+            return None
+        return job.get("receipt_id") or f"activity:{job['id']}:{job['started_at']:.6f}"
+
     def chat_action(self, action: str, args: dict) -> dict:
         # Defense in depth: only the locally confirmed, typed game actions
         # accepted by the optional ChatPanel ever reach this mapping.
@@ -996,7 +1004,7 @@ class SundotApp(QObject):
             elif key == "chat":
                 from chat_panel import ChatPanel
                 panel=ChatPanel(context_provider=self.chat_context,action_handler=self.chat_action,
-                                data_root=self.data_root)
+                                data_root=self.data_root,activity_identity=self._chat_activity_identity)
             elif key == "path":
                 from pathgame import PathGameWindow
                 panel = PathGameWindow(

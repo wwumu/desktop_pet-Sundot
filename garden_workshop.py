@@ -9,6 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
+from shiboken6 import isValid
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QBrush, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
 from PySide6.QtWidgets import (QAbstractButton, QComboBox, QFrame, QGridLayout, QHBoxLayout,
@@ -597,7 +598,12 @@ class WorkshopWidget(QWidget):
         self.feed.setText("已撤销。发现过的花色、访客和开花进度不会倒退。")
         self._save();self.refresh()
     def _plans(self):
-        BlueprintDialog(self).exec()
+        dialog = BlueprintDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            if isValid(dialog):
+                dialog.deleteLater()
     def _save_plan(self,i,parent=None):
         old=self.data.get("blueprints",[None]*3)[i]
         title="替换花圃蓝图" if old else "保存花圃蓝图"
@@ -669,14 +675,22 @@ class WorkshopWidget(QWidget):
         for key in self.data["variants"]:
             if eco.VARIANTS[key][1]==c["item"]:
                 menu.addAction(eco.VARIANTS[key][0],lambda k=key:self._act(lambda:eco.recolor(self.data,self.index,k)))
-        menu.exec(self.color_btn.mapToGlobal(self.color_btn.rect().bottomLeft()))
+        try:
+            menu.exec(self.color_btn.mapToGlobal(self.color_btn.rect().bottomLeft()))
+        finally:
+            if isValid(menu):
+                menu.deleteLater()
     def _menu(self,i,point):
         self.index=i;self.refresh();menu=QMenu(self)
         if self.data["cells"][i]:
             menu.addAction("收起到苗圃 / 收纳",self._remove)
             if eco.is_flower(self.data["cells"][i]):menu.addAction("选择花色",self._color)
         else:menu.addAction("选择工具箱中的种子或摆件",lambda:self.palette.showPopup())
-        menu.exec(point)
+        try:
+            menu.exec(point)
+        finally:
+            if isValid(menu):
+                menu.deleteLater()
     def _rebuild(self):
         d=self.data;seeds=tuple(self.state.data.get("seeds",()));decor=tuple(self.state.data.get("decor",()))
         active=eco.eligible_visitors(d)

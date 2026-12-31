@@ -132,6 +132,59 @@ def _alpha_bounds(img: QImage) -> QRect:
     return rect if not rect.isEmpty() else img.rect()
 
 
+_HIT_ALPHA = 24
+# One threshold lookup table per bit position; translate and OR operate in
+# native code instead of doing per-pixel Python/Qt calls while loading art.
+_HIT_LANES = tuple(bytes(0 if a < _HIT_ALPHA else 1 << bit for a in range(256))
+                   for bit in range(8))
+
+
+class _FrameHitMask:
+    """A full-resolution, one-bit mask; the colored frame remains untouched."""
+
+    __slots__ = ("_width", "_height", "_stride", "_packed", "_fallback")
+
+    def __init__(self, image: QImage):
+        self._width, self._height = image.width(), image.height()
+        self._packed = b""
+        self._fallback = None
+        alpha = image if image.format() == QImage.Format.Format_Alpha8 else image.convertToFormat(QImage.Format.Format_Alpha8)
+        source = alpha.constBits()
+        if source is None or alpha.size() != image.size():
+            self._stride = 0
+            self._fallback = image
+            return
+        self._stride = alpha.bytesPerLine()
+        # Keep Alpha8's row stride, then pad just the end to one whole byte.
+        raw = bytes(source)
+        raw += b"\x00" * (-len(raw) % 8)
+        bits = 0
+        for offset, table in enumerate(_HIT_LANES):
+            bits |= int.from_bytes(raw[offset::8].translate(table), "little")
+        self._packed = bits.to_bytes(len(raw) // 8, "little")
+
+    def width(self) -> int:
+        return self._width
+
+    def height(self) -> int:
+        return self._height
+
+    def size(self) -> QSize:
+        return QSize(self._width, self._height)
+
+    def rect(self) -> QRect:
+        return QRect(0, 0, self._width, self._height)
+
+    def sizeInBytes(self) -> int:
+        return self._fallback.sizeInBytes() if self._fallback is not None else len(self._packed)
+
+    def hit(self, x: int, y: int) -> bool:
+        if self._fallback is not None:
+            return self._fallback.pixelColor(x, y).alpha() >= _HIT_ALPHA
+        index = y * self._stride + x
+        return bool(self._packed[index >> 3] & (1 << (index & 7)))
+
+
 class _FramePixmapStore:
     """Keep small atlas poses resident; decode authored PNGs when displayed.
 
@@ -191,7 +244,7 @@ class _FramePixmapStore:
 
 class _Art:
     def __init__(self, directory: Path):
-        self.images: dict[tuple[int, int], QImage] = {}
+        self.images: dict[tuple[int, int], QImage | _FrameHitMask] = {}
         self.pixmaps = _FramePixmapStore()
         self.clips = {}
         sheet = QImage(str(directory / "spritesheet-extended.png"))
@@ -293,8 +346,7 @@ class _Art:
             seq=[]
             for i,im in enumerate(drawings):
                 key=(-1,20+group*12+i)
-                alpha=im.convertToFormat(QImage.Format.Format_Alpha8)
-                self.images[key]=alpha if not alpha.isNull() and alpha.size()==im.size() else im
+                self.images[key]=_FrameHitMask(im)
                 self.pixmaps.remember(key,paths[i],target_size)
                 self.seat_layout[key]=anchor
                 if action in _MOVEMENT_GROUPS or (action in _V4_GROUPS and target_size.height()==640) or action.startswith("episode_nap_"):
@@ -329,15 +381,11 @@ class _Art:
             im=QImage(str(directory/"garden"/(key+".png")))
             if not im.isNull():
                 self.life_props[name]=QPixmap.fromImage(im.copy(_alpha_bounds(im)))
-        # Keep one-byte hit masks only; authored animations already converted
-        # above, so initialization never accumulates their full-color frames.
-        # Small atlas images are converted here after their initial geometry.
+        # Small atlas images are packed after their alpha-based geometry
+        # has been measured. Authored animations are already packed above.
         for frame_key,source in self.images.items():
-            if source.format()==QImage.Format.Format_Alpha8:
-                continue
-            alpha=source.convertToFormat(QImage.Format.Format_Alpha8)
-            if not alpha.isNull() and alpha.size()==source.size():
-                self.images[frame_key]=alpha
+            if isinstance(source, QImage):
+                self.images[frame_key]=_FrameHitMask(source)
 
     def _load(self, sheet: QImage, row: int, column: int) -> None:
         key = (row, column)
@@ -2957,7 +3005,7 @@ class PetWindow(QWidget):
             return "pat" if rect.adjusted(25, 18, -25, -15).contains(point) else None
         x = min(im.width() - 1, max(0, int((point.x() - rect.x()) / rect.width() * im.width())))
         y = min(im.height() - 1, max(0, int((point.y() - rect.y()) / rect.height() * im.height())))
-        if im.pixelColor(x, y).alpha() < 24:
+        if not im.hit(x, y):
             return None
         group = self._art.seat_groups.get(self._frame, "")
         # A small actual book hit target on the registered book drawings.

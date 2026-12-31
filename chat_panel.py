@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 
 from chat_service import (
     MAX_USER_CHARS, ChatConfig, ChatError, ChatResponse, ChatService, IntentGate,
-    bounded_history, context_text, public_context,
+    bounded_history, context_text, normalize_endpoint, public_context,
     DEFAULT_HISTORY_MODE, STORAGE_HISTORY_MODE, HISTORY_PROFILES, memory_context, growth_context,
 )
 
@@ -59,7 +59,8 @@ class ChatPanel(QDialog):
     def __init__(self, context_provider: Callable[[], Mapping] | None = None,
                  action_handler: Callable[[str, dict], object] | None = None,
                  parent: QWidget | None = None, *, data_root: Path | str | None = None,
-                 service: ChatService | None = None, minimum_send_gap: float = 1.5):
+                 service: ChatService | None = None, minimum_send_gap: float = 1.5,
+                 activity_identity: Callable[[], str | None] | None = None):
         super().__init__(parent)
         self.setWindowTitle("Sundot · 小小闲聊")
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
@@ -68,8 +69,11 @@ class ChatPanel(QDialog):
         self.setMinimumSize(370, 440)
         self._provider = context_provider
         self._handler = action_handler
+        self._activity_identity = activity_identity
+        self._request_activity = self._pending_activity = None
         # Credential/config and history exist only in process memory.
         self._config: ChatConfig | None = None
+        self._last_enabled_endpoint: str | None = None
         self._history: list[dict] = []
         self._current_id: str | None = None
         self._current_text: str = ""
@@ -154,11 +158,13 @@ class ChatPanel(QDialog):
         # If no game handler is wired, only a read-only local inspect is available;
         # do not advertise other functions without their actual integration.
         self.allow_actions.setEnabled(action_handler is not None)
+        self.endpoint.textChanged.connect(self._endpoint_changed)
         scroll.setWidget(form_widget)
         card.addWidget(scroll)
         notice = QLabel(
             "连接后，输入的消息、近期对话及你上方勾选的背景会发送给该服务商。"
             "可能产生 API 费用，服务商也可能保留数据。密钥与近期对话只驻内存，不写存档、日志或 Git；本地记忆另行授权。"
+            "改换 API 地址会清除背景分享与游戏动作勾选，请重新选择。"
             "停用/清空会取消待处理请求；取消不能保证服务商不计费。"
         )
         notice.setObjectName("muted")
@@ -348,6 +354,17 @@ class ChatPanel(QDialog):
     def active(self) -> bool:
         return self._config is not None
 
+    def _endpoint_changed(self, value: str) -> None:
+        if self._last_enabled_endpoint is None:
+            return
+        try:
+            endpoint = normalize_endpoint(value)
+        except ChatError:
+            endpoint = None
+        if endpoint != self._last_enabled_endpoint:
+            for option in (self.share_state, self.share_weather, self.allow_actions):
+                option.setChecked(False)
+
     def enable_connection(self) -> None:
         if self._config is not None:
             return
@@ -365,6 +382,7 @@ class ChatPanel(QDialog):
             self._status(str(e), True)
             return
         self._config = config
+        self._last_enabled_endpoint = config.endpoint
         self.transcript.setPlaceholderText("喵~ 说说今天想聊些什么吧。")
         # Remove the visible password input; only the ephemeral config keeps it.
         self.key.clear()
@@ -378,10 +396,12 @@ class ChatPanel(QDialog):
     def _stop_request(self) -> None:
         self._current_id = None
         self._current_text = ""
+        self._request_activity = None
         self._service.cancel(notify=False)
 
     def _discard(self) -> None:
         self._gate.discard()
+        self._pending_activity = None
         self.proposal_card.hide()
         self.proposal_label.clear()
 
@@ -607,6 +627,8 @@ class ChatPanel(QDialog):
             return
         self._discard()
         context = self._safe_context(config)
+        # Local identity only: never include a task ID or clock in the model payload.
+        activity = self._activity_identity() if config.enable_tools and self._activity_identity else None
         try:
             rid = self._service.send(config, self._history, text, context, memories=entries, growth=growth)
         except ChatError as e:
@@ -614,6 +636,7 @@ class ChatPanel(QDialog):
             return
         self._next_send = time.monotonic() + self._min_gap
         self._current_id, self._current_text = rid, text
+        self._request_activity = activity
         self._append("你", text)
         if self._allow_background_session and (config.share_memory or config.share_growth):
             remembered = len(memory_context(entries, config.api_key)) if config.share_memory else 0
@@ -635,6 +658,7 @@ class ChatPanel(QDialog):
                                     response.intent, response.rejected_tools, response.token_count)
         self._current_id = None
         self._current_text = ""
+        activity, self._request_activity = self._request_activity, None
         self._append("Sundot", response.text)
         if response.rejected_tools:
             self._append("提示", "不支持或不合规的模型操作已被拦截，未调用任何本地功能。")
@@ -645,6 +669,7 @@ class ChatPanel(QDialog):
         if response.intent and self._config.enable_tools and self._handler is not None:
             pending = self._gate.propose(request_id, response.intent)
             if pending is not None:
+                self._pending_activity = activity if pending.intent.action == "cancel_activity" else None
                 self.proposal_label.setTextFormat(Qt.TextFormat.PlainText)
                 self.proposal_label.setText(
                     f"Sundot 想要：{pending.intent.label}。\n这是模型提出的建议。"
@@ -663,6 +688,7 @@ class ChatPanel(QDialog):
             return
         self._current_id = None
         self._current_text = ""
+        self._request_activity = None
         self._append("提示", text)
         self._update_controls()
         if self._config is not None:
@@ -677,7 +703,18 @@ class ChatPanel(QDialog):
         if self._handler is None:
             return {"ok": False, "text": "没有连接本地游戏动作。"}
         # Only called by the confirmation gate (with revalidated enums).
-        return self._handler(action, args)
+        if action == "cancel_activity" and self._activity_identity is not None:
+            if self._pending_activity is None or self._activity_identity() != self._pending_activity:
+                return {"ok": False, "text": "刚才的安排已变化，没有取消其他活动。"}
+        result = self._handler(action, args)
+        if action == "cancel_activity" and isinstance(result, Mapping):
+            if result.get("event") == "activity_complete":
+                # The requested task reached its deadline before confirmation.
+                # Preserve its actual reward/receipt, but do not claim a cancellation.
+                return {"ok": False, "text": result.get("text", "活动已自然完成。") + "这项安排没有被取消。"}
+            if self._activity_identity is not None and result.get("event") != "activity_cancel":
+                return {**result, "ok": False}
+        return result
 
     def confirm_action(self) -> None:
         config, pending = self._config, self._gate.pending
@@ -686,6 +723,7 @@ class ChatPanel(QDialog):
         self.proposal_card.hide()
         self.proposal_label.clear()
         result = self._gate.confirm(pending.operation_id, self._run_intent)
+        self._pending_activity = None
         if result.get("ok") is True and pending.intent.action != "inspect_pet":
             self._last_confirmed_action = {"action":pending.intent.action, "args":pending.intent.arguments()}
         self._append("本地结果", result["text"])

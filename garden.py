@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from collections.abc import Callable
 
+from shiboken6 import isValid
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QLinearGradient,
                            QPainter, QPainterPath, QPen, QPixmap, QPolygonF)
@@ -711,7 +712,11 @@ class GardenWindow(QWidget):
             if key in self.state.data["seeds"]:
                 menu.addAction(f"播种 · {flower[0]}", lambda k=key, i=index: self._react(self.state.plant(i, k)))
         anchor = self.stage_plant if self.tabs.currentWidget() is self._scene_tab else self.plant_button
-        menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        try:
+            menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        finally:
+            if isValid(menu):
+                menu.deleteLater()
 
     def _water(self):
         self._react(self.state.water(self._selection))
@@ -745,7 +750,11 @@ class GardenWindow(QWidget):
             menu.addSeparator()
             menu.addAction("收起摆件", lambda i=index: self._react(self.state.place_decor(i, None)))
         anchor = self.decor_tiles[index] if anchor is None else anchor
-        menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        try:
+            menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        finally:
+            if isValid(menu):
+                menu.deleteLater()
 
     def _visit(self):
         self._react(self.state.visit_garden())
