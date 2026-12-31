@@ -733,12 +733,8 @@ class SundotApp(QObject):
         return context
 
     def _chat_activity_identity(self) -> str | None:
-        # New and restored activities carry a stable receipt ID so adjusting
-        # wall-clock deadlines doesn't invalidate the same task's proposal.
-        job = self.state.life.get("activity")
-        if not isinstance(job, dict):
-            return None
-        return job.get("receipt_id") or f"activity:{job['id']}:{job['started_at']:.6f}"
+        # Use the same local identity that the clock and diary retain.
+        return self.state.activity_identity()
 
     def chat_action(self, action: str, args: dict) -> dict:
         # Defense in depth: only the locally confirmed, typed game actions
