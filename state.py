@@ -141,6 +141,15 @@ SETTINGS = {"size": 1.0, "always_on_top": True, "position": None, "quiet": False
             "life_visitors": True, "life_preference": "natural", "life_routine": True, "life_desk_prop": False, "life_social": True, "life_invites": True}
 
 
+def life_is_hungry(fullness) -> bool:
+    """Use the same exact boundary for self-care and every status view."""
+    return type(fullness) in (int, float) and fullness <= LIFE_HUNGER_THRESHOLD
+
+
+def life_fullness_label(fullness: float) -> str:
+    return '有点饿' if life_is_hungry(fullness) else '吃饱啦' if fullness >= 85. else '刚刚好'
+
+
 def _life_default(now: float | None = None) -> dict[str, Any]:
     now = time.time() if now is None else now
     return {"fullness": 57.0, "coins": 20, "foods": {"cookie": 4, "seed": 2, "cake": 1},
@@ -278,7 +287,7 @@ def _restore(value: dict) -> dict:
         for key in ("last_tick", "last_ate", "last_request", "last_ambient", "last_activity_update", "last_auto_work"):
             life[key] = _number(raw_life.get(key), life[key], 0., now)
         life["ambient_due"] = _number(raw_life.get("ambient_due"), life["ambient_due"], 0., now + 600.)
-        prior_request = 1 if life["last_request"] and not any(life["foods"].values()) and life["fullness"] <= LIFE_HUNGER_THRESHOLD else 0
+        prior_request = 1 if life["last_request"] and not any(life["foods"].values()) and life_is_hungry(life["fullness"]) else 0
         life["request_stage"] = _integer(raw_life.get("request_stage"), prior_request, high=2)
         if any(life["foods"].values()):
             life["request_stage"] = 0
@@ -621,7 +630,7 @@ class GameState:
         name, _, fullness, _ = LIFE_FOODS[chosen]
         stock[chosen] -= 1
         self.life["fullness"] = min(100., self.life["fullness"] + fullness)
-        if not any(stock.values()) and self.life["fullness"] <= LIFE_HUNGER_THRESHOLD:
+        if not any(stock.values()) and life_is_hungry(self.life["fullness"]):
             self.life["request_stage"] = 1
             self.life["last_request"] = now
         else:
@@ -764,7 +773,7 @@ class GameState:
             return None
         job = life["activity"]
         asleep_job = job is not None and job["id"] == "nap"
-        hunger_due = life["fullness"] <= LIFE_HUNGER_THRESHOLD and (life["last_ate"] == 0 or now - life["last_ate"] >= LIFE_SNACK_COOLDOWN)
+        hunger_due = life_is_hungry(life["fullness"]) and (life["last_ate"] == 0 or now - life["last_ate"] >= LIFE_SNACK_COOLDOWN)
         stocked = any(life["foods"].values())
         if not asleep_job and hunger_due and stocked:
             return self.feed_food(now=now, automatic=True)
@@ -826,7 +835,7 @@ class GameState:
             lo, hi = LIFE_FREQUENCIES.get(self.settings.get("life_frequency"), LIFE_FREQUENCIES["normal"])
             life["ambient_due"] = now + random.uniform(lo, hi)
             choices = (
-                ("sit", "唔姆的桌边，今天也是晴天。"),
+                ("sit", "小太阳发卡，今天也戴好啦。"),
                 ("look", "刚刚好像看见一只从花间飞走的蝴蝶。"),
                 ("wave", "在这儿伸个懒腰。喵～"),
                 ("curious", "今天想给庭院留个好位置。"),

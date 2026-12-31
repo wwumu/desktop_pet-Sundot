@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from social_interaction import SocialContext, SocialDirector, SOCIAL_PACING
 from daily_life import CLIPS
+from state import life_is_hungry
 
 from desktop_ecology import (EpisodeDirector, NapRhythm, SPECS, V4_TRIPHASE,
                              WEATHER_RENDERERS, available_episodes, compose_episode,
@@ -799,6 +800,7 @@ class PetWindow(QWidget):
         self._active_action = ""
         self._hold_triggered = False
         self._clip: list[tuple[tuple[int, int], int, float]] = []
+        self._clip_presentation: str | None = None
         self._clip_index = 0
         self._repeat = False
         self._leave_after_clip: str | None = None
@@ -881,6 +883,7 @@ class PetWindow(QWidget):
         self._bubble = _Bubble(self)
         self._hover_status = _HoverStatus(self)
         self._hover_point = None
+        self._hover_moved_at = float('-inf')
         self._hover_seen = False
         self._hover_timer = QTimer(self,singleShot=True)
         self._hover_timer.timeout.connect(self._hover_timeout)
@@ -937,19 +940,30 @@ class PetWindow(QWidget):
             result["current_toy"]=self._social.play.toy
         return result
 
+    def is_showing_meal(self) -> bool:
+        """Playback from a real, already settled meal, not a background job."""
+        return bool(self._clip and self._clip_presentation == 'meal')
+
+    @staticmethod
+    def _is_meal_receipt(receipt) -> bool:
+        return bool(receipt and receipt.get('ok') is True and
+                    receipt.get('event') in ('feed', 'auto_eat') and
+                    receipt.get('food_id') in ('cookie', 'seed', 'cake'))
+
     def _social_context(self, *, explicit_menu=False, priority=False):
         group=self._art.seat_groups.get(self._frame,"")
         replying=bool(self._clip and self._clip_index<self._read_reply_frames)
         stage="reply" if replying or group.startswith("social_read_") else ("hold" if (group.endswith("_hold") or group in ("read","garden","shop","eat")) else "idle")
-        # Domain state outranks even a visible social animation.
-        if self._life_activity=="nap":
+        # A real receipt currently displayed takes priority over the
+        # parallel job timer; jobs otherwise outrank generic animation.
+        if self.is_showing_meal():
+            busy="eat"
+        elif self._life_activity=="nap":
             busy="nap"
         elif self.is_sleeping():
             busy="sleep"
         elif self._life_activity in ("read","garden","shop"):
             busy=self._life_activity
-        elif self._clip and (group=="eat" or group.startswith(("episode_snack_","episode_eat_"))):
-            busy="eat"
         elif self._visitor_layer.active():
             busy="visitor"
         elif self._episode_id in WEATHER_RENDERERS:
@@ -959,7 +973,8 @@ class PetWindow(QWidget):
             stage=self._social_stage
         elif self._episode_id in ("read","garden","play") and stage in ("hold","reply"):
             busy=self._episode_id
-        elif (self._clip and group!="idle" and self._frame[0]!=0) or self._wandering or self._episode_id is not None:
+        elif ((self._clip and self._clip_presentation != 'pointer_glance' and
+               group!="idle" and self._frame[0]!=0) or self._wandering or self._episode_id is not None):
             busy="other"
         else:
             busy="idle"
@@ -988,6 +1003,9 @@ class PetWindow(QWidget):
     def _cancel_social(self, reason="neutral", *, reset_clip=True):
         if not hasattr(self,"_social"):
             return
+        stale_afterglow=(reset_clip and not self._clip and not self._press and not self._dragging
+                         and reason=="panel" and (self._visible_idle_mood() is not None or
+                         self._art.seat_groups.get(self._frame, "").startswith("social_idle_")))
         self._social.cancel(reason)
         had_scene=self._social_stage is not None
         was_clip=self._social_clip_phase is not None
@@ -1011,6 +1029,8 @@ class PetWindow(QWidget):
                 self._start_clip([])
             self._sync_desk_prop()
             self.update()
+        elif stale_afterglow:
+            self._return_to_rest()
 
     def _social_line(self,event):
         if event and event.line and self._life_bubbles and not self._quiet and self.isVisible():
@@ -1287,7 +1307,8 @@ class PetWindow(QWidget):
             self._cancel_social("panel")
             return False
         ctx=self._social_context(priority=(not allow_offer or not self._life_invites) and not self.social_is_active())
-        weights=self._daily.social_weights() if self._daily is not None and hasattr(self._daily,"social_weights") else None
+        weights=(self._daily.social_weights() if self._life_routine and self._daily is not None
+                 and hasattr(self._daily,"social_weights") else None)
         event=self._social.tick(ctx,now=now,available=self.social_available(),weights=weights)
         if event is None:
             return self.social_is_active()
@@ -1370,13 +1391,16 @@ class PetWindow(QWidget):
 
     def _social_touch_react(self,event,ctx,action):
         """Return True when visual response is handled without old duplicate."""
-        if ctx is None or not ctx.enabled:
+        if ctx is None:
             return False
         if ctx.busy=="eat":
             # Do not disturb/completely replay a real food receipt. A single
             # local speech response may occur while its current clip stays.
-            self._social_line(event)
+            if ctx.enabled:
+                self._social_line(event)
             return True
+        if not ctx.enabled:
+            return False
         if event is None:
             # A rapid repeat was throttled by the director. Preserve an
             # existing animation, journal and inventory, and don't spam bubbles.
@@ -1466,7 +1490,7 @@ class PetWindow(QWidget):
     def _hover_text(self) -> str:
         """Describe actual domain job or visible animation, not plans/mood guesses."""
         group=self._art.seat_groups.get(self._frame,"")
-        if self._clip and (group=="eat" or group.startswith(("episode_snack_","episode_eat_"))):
+        if self.is_showing_meal():
             return "正在吃东西"
         if self._life_activity=="nap" or self.is_sleeping():
             return "正在小睡"
@@ -1514,6 +1538,7 @@ class PetWindow(QWidget):
         self._hover_timer.stop()
         self._hover_status.hide()
         self._hover_point=None
+        self._hover_moved_at=float('-inf')
         self._hover_seen=False
 
     def _hover_valid(self):
@@ -1534,6 +1559,8 @@ class PetWindow(QWidget):
 
     def _hover_track(self,point):
         first=self._hover_point is None
+        if first or self._hover_point != point:
+            self._hover_moved_at=time.monotonic()
         self._hover_point=QPointF(point)
         if not self._hover_valid():
             self._clear_hover()
@@ -1808,6 +1835,7 @@ class PetWindow(QWidget):
         self._press = None
         self._dragging = False
         self._clip = []
+        self._clip_presentation = None
         self._offset = 0.0
         self._return_to_rest()
         self._desk_prop.hide()
@@ -1902,10 +1930,7 @@ class PetWindow(QWidget):
         act=life.get("activity")
         activity=act.get("id") if isinstance(act,dict) else None
         wearable=life.get("equipped")
-        try:
-            hungry=float(life.get("fullness",100.))<=53.
-        except (ValueError,TypeError):
-            hungry=False
+        hungry=life_is_hungry(life.get("fullness"))
         if (activity,wearable,hungry)!=(self._life_activity,self._life_wearable,self._life_hungry):
             old_activity=self._life_activity
             changed_activity=activity!=old_activity
@@ -2159,7 +2184,9 @@ class PetWindow(QWidget):
         return bool(self.isVisible() and self._life_auto and not self._quiet and not self._scene_blocked
                     and not self.social_is_active() and not self._life_activity and not self.is_sleeping()
                     and not self._clip and self._episode_id is None and not self._wandering
-                    and not self._dragging and self._press is None and self._hover_point is None and not self._visitor_layer.active()
+                    and not self._dragging and self._press is None and not self._visitor_layer.active()
+                    and (self._hover_point is None or (not self._hover_status.isVisible()
+                         and now-self._hover_moved_at>=3.))
                     and not self._bubble.isVisible() and not self._quick.isVisible()
                     and self._ambient_pending is None and not self._ambient_events
                     and now>=self._direct_until and now>=self._settling_until
@@ -2353,10 +2380,11 @@ class PetWindow(QWidget):
                 sequence=self._nap_exit() or sequence
             elif was_sleeping and gesture=="eat":
                 sequence=self._nap_exit()+list(sequence or ())
+            presentation="meal" if gesture=="eat" and self._is_meal_receipt(metadata) else None
             if sequence:
-                self._start_clip(sequence)
+                self._start_clip(sequence,presentation=presentation)
             elif name=="feed" and seated in self._art.images:
-                self._start_clip([(seated,1250 if not self._quiet else 850,0.0)])
+                self._start_clip([(seated,1250 if not self._quiet else 850,0.0)],presentation=presentation)
             elif life_pose in self._art.images:
                 self._start_clip([])
             elif name in ("wave","jump") and not self._quiet and self._art.clips.get(name):
@@ -2532,6 +2560,7 @@ class PetWindow(QWidget):
         self._wander_look_range=None
         self._frame_timer.stop()
         self._clip = []
+        self._clip_presentation = None
         self._scene_positions=None
         self._prop_use_range=None
         self._offset = 0.0
@@ -2577,7 +2606,7 @@ class PetWindow(QWidget):
         self.update()
 
     def _start_clip(self, sequence, repeat: bool = False, *, episode_id: str | None = None,
-                    positions=None, prop_use=None, social_phase=None) -> None:
+                    positions=None, prop_use=None, social_phase=None, presentation=None) -> None:
         if social_phase is None and self.social_is_active():
             self._cancel_social("operation",reset_clip=False)
         self._social_clip_phase=social_phase
@@ -2597,6 +2626,7 @@ class PetWindow(QWidget):
         self._prop_use_range=prop_use
         self._frame_timer.stop()
         self._clip = list(sequence)
+        self._clip_presentation = presentation if self._clip else None
         self._clip_index = 0
         self._repeat = repeat
         if not self._clip:
@@ -2656,7 +2686,9 @@ class PetWindow(QWidget):
         else:
             if self._wandering:
                 self._stop_wander(rest=False, return_home=True)
+            finished_meal = self.is_showing_meal()
             self._clip = []
+            self._clip_presentation = None
             self._scene_positions=None
             self._prop_use_range=None
             self._sync_desk_prop()
@@ -2677,7 +2709,11 @@ class PetWindow(QWidget):
                 self._defer_wander(now,minimum=35.)
                 self._nap_not_before = max(self._nap_not_before, now + 15.)
             if self._leave_after_clip:
-                self._rest = self._leave_after_clip
+                # The job can settle while an authorized meal is playing.
+                if finished_meal:
+                    self._rest = 'sleep' if self._life_activity=='nap' else 'sitting'
+                else:
+                    self._rest = self._leave_after_clip
                 self._leave_after_clip = None
             self._return_to_rest()
 
@@ -2775,14 +2811,15 @@ class PetWindow(QWidget):
                 sequence=self._nap_exit() or sequence
             elif animation_action=="eat" and was_sleeping:
                 sequence=self._nap_exit()+list(sequence or ())
+            presentation="meal" if animation_action=="eat" and self._is_meal_receipt(receipt) else None
             if sequence:
                 self._leave_after_clip="sitting"
                 self._rest="standing"
-                self._start_clip(sequence)
+                self._start_clip(sequence,presentation=presentation)
             elif name=="feed" and self._leave_after_clip=="sitting" and seated in self._art.images:
                 # Only an eating-specific drawing is preferable to the
                 # unrelated standing gestures if the eat strip is absent.
-                self._start_clip([(seated,920,0.0)])
+                self._start_clip([(seated,920,0.0)],presentation=presentation)
             else:
                 self._start_clip(self._art.clips.get(name,self._art.clips["curious"]))
         if not self._ambient_callback:
@@ -2959,7 +2996,7 @@ class PetWindow(QWidget):
             key = _SEATED["curious"]
             if key in self._art.images and now >= self._next_seated_glance:
                 self._next_seated_glance = now + 18
-                self._start_clip([(key, 620, 0.0)])
+                self._start_clip([(key, 620, 0.0)],presentation="pointer_glance")
             return
         if self._rest != "standing":
             return
@@ -3169,6 +3206,8 @@ class PetWindow(QWidget):
                 answer=self._social.decide_touch("book",snapshot)
                 self._social_touch_react(answer,snapshot,"book")
             self._social_read_resume=False
+        elif snapshot is not None and snapshot.busy=="eat":
+            self._emit_social_touch(zone,zone,snapshot)
         elif self._life_activity=="nap":
             # Arranged naps are real domain jobs. A poke never implicitly
             # wakes/cancels/settles them; the explicit activity cancel does.

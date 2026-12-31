@@ -16,7 +16,7 @@ import sys
 import time
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
-from PySide6.QtCore import QLockFile, QPoint, QTimer, Qt
+from PySide6.QtCore import QEvent, QObject, QLockFile, QPoint, QTimer, Qt
 from PySide6.QtGui import QActionGroup, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QScrollArea, QSystemTrayIcon
 
@@ -173,8 +173,9 @@ def app_icon(assets: Path) -> QIcon:
     return QIcon(pixmap)
 
 
-class SundotApp:
+class SundotApp(QObject):
     def __init__(self, app: QApplication, data_root: Path, *, use_tray: bool = True):
+        super().__init__()
         from pet import PetWindow
         from state import GameState
         from daily_life import DailyLife
@@ -206,6 +207,9 @@ class SundotApp:
         self.panels = {}
         self._garden_sign = None
         self._stopping = False
+        self._panel_scene_timer = QTimer(self)
+        self._panel_scene_timer.setSingleShot(True)
+        self._panel_scene_timer.timeout.connect(self.sync_scene_blocker)
         self._ambient_visits = 0
 
         self.icon = app_icon(self.assets)
@@ -347,10 +351,10 @@ class SundotApp:
         return menu
 
     def sync_menu(self) -> None:
-        from state import LIFE_FOODS, LIFE_ACTIVITIES
+        from state import LIFE_FOODS, LIFE_ACTIVITIES, life_fullness_label
         from life import activity_brief, seconds_text
         life = self.state.life
-        wellbeing = "吃饱啦" if life["fullness"] >= 85 else "刚刚好" if life["fullness"] >= 53 else "有一点饿"
+        wellbeing = life_fullness_label(life['fullness'])
         self.status_action.setText(f"{wellbeing} · 零钱 {life['coins']}")
         for key, action in self.food_actions.items():
             name, _, _, _ = LIFE_FOODS[key]
@@ -385,6 +389,15 @@ class SundotApp:
         # Hiding the only interactive surface without a tray would strand the app.
         self.visible_option.setVisible(self.tray is not None)
         self.visible_option.setText("隐藏桌宠" if self.pet.isVisible() else "显示桌宠")
+
+    def eventFilter(self, watched, event):
+        if (not self._stopping and event.type() in (QEvent.Type.Show, QEvent.Type.Hide,
+                QEvent.Type.WindowStateChange) and watched in self.panels.values()):
+            # QWidget panels have no QDialog.finished. Recheck all windows
+            # next turn, after Qt commits this event's visibility/state.
+            if not self._panel_scene_timer.isActive():
+                self._panel_scene_timer.start(0)
+        return super().eventFilter(watched, event)
 
     def sync_scene_blocker(self) -> None:
         if self._stopping:
@@ -572,6 +585,8 @@ class SundotApp:
         episode=pet._episode_id
         if isinstance(episode,str) and episode.startswith("weather_"):
             return None
+        if pet.is_showing_meal():
+            return "food_eat"
         if pet._clip and episode in _CHAT_IDLE_BEHAVIORS:
             return episode
         visitor=pet._visitor_layer
@@ -592,18 +607,6 @@ class SundotApp:
             "episode_shopwrap_enter","episode_shopwrap_hold","episode_shopwrap_exit",
         }:
             return "shopwrap"
-        food_groups={
-            "episode_snack_enter","episode_snack_exit",
-            "episode_eat_seed_enter","episode_eat_seed_hold","episode_eat_seed_exit",
-            "episode_eat_cake_enter","episode_eat_cake_hold","episode_eat_cake_exit",
-        }
-        if group in food_groups:
-            return "food_eat"
-        if group=="eat" and any(pet._art.seat_groups.get(frame,"") in food_groups
-                                for frame,_,_ in pet._clip):
-            # The cookie's existing chew strip is shared by its actual
-            # receipt-driven take/put-away scene, not an invented snack.
-            return "food_eat"
         return None
 
     def _chat_garden(self) -> dict:
@@ -782,7 +785,7 @@ class SundotApp:
         receipt=f"toy:{token}"
         if self.state.settings.get("life_routine",True):
             self.daily.record_social_play(toy,event_id=token)
-            self.daily.record_player("play",event_id=receipt)
+            self.daily.record_player("play",event_id=receipt,remember=False)
             self.daily.record_fact("play",toy,event_id=receipt)
         self._journal_event("toy",toy,receipt)
 
@@ -939,17 +942,12 @@ class SundotApp:
         # should see the rendered pose, including after hidden/ambient changes.
         if action not in {"idle_sleep", "wake"}:
             self.state.sync_sleeping(self.pet.is_sleeping())
-        touch=self.pet._social_touch_event
-        social_touch=bool(touch and touch[1] is not None and touch[1].enabled)
         if self.state.settings.get("life_routine",True) and action!="idle_sleep" and not self.pet._ambient_callback:
-            # Touching her lower body is still a valid local gesture, not a
-            # completed shared play session. The latter has its own receipt.
-            key="play" if action=="play" and not social_touch else "pet"
-            self.daily.record_player(key)
+            # The lower-body action is a touch even with social scenes off.
+            # Only _social_completed can record a real shared toy session.
+            self.daily.record_player("pet")
             if action in ("pat","ears","tail","play"):
-                self.daily.record_fact("pet",action)
-            if action=="play" and not social_touch:
-                self.daily.record_fact("play","toy")
+                self.daily.record_fact("pet", "body" if action=="play" else action)
         if action=="nap_touch":
             self.show_reaction({"animation":"sleep","text":""},action=action)
         else:
@@ -1014,8 +1012,7 @@ class SundotApp:
             panel.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
             panel.setWindowIcon(self.icon)
             self.panels[key] = panel
-            if hasattr(panel, "finished"):
-                panel.finished.connect(lambda _=None: QTimer.singleShot(0, self.sync_scene_blocker))
+            panel.installEventFilter(self)
         if key in {"garden", "life"}:
             if key=="garden" and self.state.settings.get("life_routine",True):
                 self.daily.record_player("garden")
@@ -1038,6 +1035,7 @@ class SundotApp:
         if self._stopping:
             return
         self._stopping = True
+        self._panel_scene_timer.stop()
         self.life_timer.stop()
         if self._weather_controller is not None:
             self._weather_controller.close()

@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QProgressBar,
     QPushButton, QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget, QMessageBox,
 )
-from state import DECOR, FLOWERS, LIFE_FOODS, LIFE_ACTIVITIES, LIFE_WEARABLES, LIFE_DECOR_PRICES, SHOP_ONLY_DECOR
+from state import DECOR, FLOWERS, LIFE_FOODS, LIFE_ACTIVITIES, LIFE_WEARABLES, LIFE_DECOR_PRICES, SHOP_ONLY_DECOR, life_fullness_label
 
 CREAM = "#fff9eb"
 INK = "#59442b"
@@ -455,7 +455,7 @@ class LifeWindow(QDialog):
         data=self.daily_context()
         phases={"dawn":"晨间","morning":"上午","noon":"午间","afternoon":"下午",
                 "dusk":"黄昏","evening":"晚间","night":"夜间"}
-        labels={"read":"绘本","garden":"小花","play":"毛线球","groom":"整理","rest":"休息"}
+        labels={"read":"绘本","garden":"小花","play":"玩耍","groom":"整理","rest":"休息"}
         def clock(value):
             if not isinstance(value,(int,float)):
                 return "随心"
@@ -480,7 +480,9 @@ class LifeWindow(QDialog):
             elif k=="flower":
                 label="发现"+(FLOWERS[val][0] if val in FLOWERS else "小花")
             elif k=="pet":
-                label={"pat":"被摸摸头","ears":"耳朵互动","tail":"尾巴互动","play":"一起玩耍"}.get(val,"一起陪伴")
+                label={"pat":"被摸摸头","ears":"耳朵互动","tail":"尾巴互动","body":"戳了戳她","play":"戳了戳她"}.get(val,"一起陪伴")
+            elif k=="play":
+                label={"ball":"一起玩了毛线球","paper_butterfly":"一起玩了纸蝴蝶"}.get(val,"一起玩耍")
             elif k=="player":
                 label="一起"+labels.get(val,"度过小日子")
             elif k=="bookmark":
@@ -552,7 +554,7 @@ class LifeWindow(QDialog):
         self.stock_label.setText(f"零食篮 · {sum(life['foods'].values())} 份")
         fullness=life["fullness"]
         self.fullness.setValue(round(fullness))
-        self.fullness_text.setText("吃饱啦" if fullness>=85 else "刚刚好" if fullness>=53 else "有点饿")
+        self.fullness_text.setText(life_fullness_label(fullness))
         self.refresh_clock()
         for key,(meta,feed,buy,many) in self.food_rows.items():
             _,price,gain,_=LIFE_FOODS[key]

@@ -832,14 +832,16 @@ class DailyLife:
             old = self._data["bookmark"]
             self._data["bookmark"] = value not in {"off", "clear", "done", "false", "0"}
             changed |= old != self._data["bookmark"]
-        if kind in {"visitor", "flower", "bookmark", "pet"} and (kind != "bookmark" or self._data["bookmark"]):
+        remember=(kind in {"visitor", "flower", "bookmark", "pet"} or
+                  (kind=="play" and value in SOCIAL_TOYS and event_id is not None))
+        if remember and (kind != "bookmark" or self._data["bookmark"]):
             changed |= self._append_memory(kind, value, at)
         if changed:
             self._day_entry(_day_minute(at)[0], create=True)
             self._save()
         return True
 
-    def record_player(self, action, *, event_id=None, at=None):
+    def record_player(self, action, *, event_id=None, at=None, remember=True):
         """Only explicit game interactions teach habits; no global monitoring."""
         if not isinstance(action, str) or action not in PLAYER_ACTIONS:
             return False
@@ -858,7 +860,8 @@ class DailyLife:
                 self._data["habits"][key] = {"weight": amount, "at": at.isoformat(timespec="seconds")}
                 self._player_throttle[key] = now
                 changed = True
-            changed |= self._append_memory("player", key, at)
+            if remember:
+                changed |= self._append_memory("player", key, at)
         elif action in {"pet", "head", "pat", "ear", "ears", "tail", "wave", "hello"}:
             changed |= self._append_memory("player", "pet", at)
         if changed:
