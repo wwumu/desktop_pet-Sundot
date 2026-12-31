@@ -174,7 +174,8 @@ class GameChatContextIntegration(unittest.TestCase):
                     app.open_panel("chat")
                 constructor.assert_called_once_with(context_provider=app.chat_context,
                                                     action_handler=app.chat_action,
-                                                    data_root=root)
+                                                    data_root=root,
+                                                    activity_identity=app._chat_activity_identity)
                 panel=app.panels["chat"]
                 self.assertIsInstance(panel,ChatPanel)
                 self.assertFalse(panel.active)
