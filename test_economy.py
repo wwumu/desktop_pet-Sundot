@@ -84,6 +84,11 @@ class EconomyRules(unittest.TestCase):
     def test_broke_job_once_offline_completion_and_cancel_cooldown_migration(self):
         s=self.s
         empty(s,1)
+        # This rule test represents an awake, free pet. Unrelated ambient
+        # sleep is randomly offered on the first tick at +45s and can make
+        # _sleeping true, legitimately postponing the economy. Keep that
+        # independent event out of this deterministic cooldown test.
+        s.life["ambient_due"]=self.fx.now+10000
         self.tick(online=False)
         self.s.save()
         self.assertNotIn("activity_start",str(self.tick(online=False)))
@@ -97,6 +102,7 @@ class EconomyRules(unittest.TestCase):
         self.assertTrue(s.cancel_activity(now=self.fx.now)["ok"])
         self.s=s=GameState(self.fx.path)
         self.assertEqual(s.life["last_auto_work"],started)
+        s.life["ambient_due"]=self.fx.now+10000
         self.tick();self.tick()
         self.assertIsNone(s.life["activity"])
         self.assertEqual(s.life["coins"],1)

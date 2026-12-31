@@ -29,6 +29,8 @@ LATE = frozenset({"evening", "night"})
 REST_PHASES = frozenset({"dawn", "noon", "afternoon", "evening", "night"})
 HABIT_KEYS = ("read", "garden", "play", "rest")
 SOCIAL_TOYS = ("ball", "paper_butterfly")
+# Counts beyond four are still real shown invitations, not a new currency.
+from social_interaction import MAX_DAILY_INVITATIONS
 SOCIAL_EVIDENCE_DAYS = 7
 SOCIAL_EVIDENCE_AGE = 14
 WEATHER_PRIMARY = ("storm", "snow", "rain", "drizzle", "fog", "overcast", "partly_cloudy", "clear")
@@ -431,7 +433,7 @@ class DailyLife:
             if isinstance(budget, dict):
                 day, count = _valid_date(budget.get("day")), budget.get("shown")
                 if day is not None and type(count) is int:
-                    out["social_budget"] = {"day": day.isoformat(), "shown": max(0,min(4,count))}
+                    out["social_budget"] = {"day": day.isoformat(), "shown": max(0,min(MAX_DAILY_INVITATIONS,count))}
             preferences = raw.get("social_preferences")
             if isinstance(preferences, dict):
                 for toy in SOCIAL_TOYS:
@@ -880,7 +882,7 @@ class DailyLife:
         if not isinstance(budget, dict):
             return False
         day, count = _valid_date(budget.get("day")), budget.get("shown")
-        if day is None or type(count) is not int or not 1 <= count <= 4:
+        if day is None or type(count) is not int or not 1 <= count <= MAX_DAILY_INVITATIONS:
             return False
         old = self.social_budget(at)
         if day.isoformat() != old["day"] or count <= old["shown"]:

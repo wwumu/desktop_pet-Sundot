@@ -15,10 +15,16 @@ from typing import Mapping
 from uuid import uuid4
 
 TOYS = frozenset({"ball", "paper_butterfly"})
+MAX_DAILY_INVITATIONS = 6
+SOCIAL_PACING = {
+    "lively": ((240.,420.),(720.,1500.),6),
+    "normal": ((300.,480.),(900.,1800.),6),
+    "quiet": ((420.,720.),(1200.,2400.),4),
+}
 EMOTIONS = frozenset({"neutral","pleased","curious","embarrassed","annoyed",
                       "startled","disappointed","playful"})
 ZONES = {"head":"head","pat":"head","ears":"ears","ear":"ears","tail":"tail",
-         "flower":"flower","body":"body","play":"body"}
+         "flower":"flower","body":"body","play":"body","book":"book"}
 BUSY = frozenset({"idle","read","garden","eat","shop","nap","sleep","visitor",
                   "weather","play","social","other"})
 BLOCK_REASONS = frozenset({"neutral","disabled","hidden","quiet","panel",
@@ -81,6 +87,7 @@ class SocialEvent:
     cancelled_token: str=""
     preserve_scene: bool=False
     zone: str=""
+    reaction: str=""
 
 def _context(value):
     if isinstance(value,SocialContext):
@@ -158,15 +165,15 @@ class SocialDirector:
         self.first_delay=_range(first_delay,(420.,720.))
         self.interval=_range(interval,(1200.,2400.))
         self.gap_limit=max(2.,min(120.,float(gap_limit))) if isinstance(gap_limit,(int,float)) and math.isfinite(gap_limit) else 12.
-        self.day_limit=max(1,min(4,day_limit)) if type(day_limit) is int else 4
-        self.session_limit=max(1,min(4,session_limit)) if type(session_limit) is int else 4
+        self.day_limit=max(1,min(MAX_DAILY_INVITATIONS,day_limit)) if type(day_limit) is int else 4
+        self.session_limit=max(1,min(MAX_DAILY_INVITATIONS,session_limit)) if type(session_limit) is int else 4
         self._day=self._wall_day()
         self._day_count=self._session_count=0
         if isinstance(budget,Mapping):
             day,count=_valid_day(budget.get("day")),budget.get("shown")
             if day and day>=self._day and type(count) is int:
                 self._day=day
-                self._day_count=max(0,min(self.day_limit,count))
+                self._day_count=max(0,min(MAX_DAILY_INVITATIONS,count))
         now=self._now()
         self._next_due=now+self.rng.uniform(*self.first_delay)
         self._last_tick=now
@@ -179,6 +186,16 @@ class SocialDirector:
         self._last_touch=-math.inf
         self._last_line=-math.inf
         self._last_text=""
+        self._last_reaction=""
+
+    def configure_pacing(self,mode):
+        """Use the existing frequency selector; never shorten a cooldown."""
+        first,interval,limit=SOCIAL_PACING.get(mode,SOCIAL_PACING["normal"])
+        old_first=self.first_delay
+        self.first_delay,self.interval=first,interval
+        self.day_limit=self.session_limit=limit
+        if first[0]>old_first[0]:
+            self._next_due=max(self._next_due,self._now()+first[0])
 
     def _wall_day(self):
         value=self.wall()
@@ -242,6 +259,14 @@ class SocialDirector:
         text=self.rng.choice(choices)
         self._last_line,self._last_text=now,text
         return text
+
+    def _reaction(self,options):
+        # Keep variations local, contextual, and avoid immediately repeating
+        # the exact same response when an alternative has actual artwork.
+        choices=list(options)
+        choice=self.rng.choices(choices,weights=[.3 if s==self._last_reaction else 1. for s in choices],k=1)[0]
+        self._last_reaction=choice
+        return choice
 
     def _spacing(self,now,outcome="normal"):
         lo,hi=self.interval
@@ -409,7 +434,9 @@ class SocialDirector:
         if now>=old.deadline:return self.cancel("play_timeout",now=now)
         if round_no<old.rounds:
             self._play=replace(old,completed=round_no,deadline=now+self.rng.uniform(20.,30.))
-            return SocialEvent("round",old.token,old.toy,"playful",round_no=round_no,rounds=old.rounds)
+            self._set_mood("playful","shared_play",now)
+            line=self._line(("接到啦！再来。","这次我来推回去。","嘿嘿，球跑到那边了。"),ctx,now,chance=.8) if old.toy=="ball" else ""
+            return SocialEvent("round",old.token,old.toy,"playful",line,round_no=round_no,rounds=old.rounds)
         self._play=None
         self._spacing(now)
         self._set_mood("pleased","completed_play",now)
@@ -421,7 +448,8 @@ class SocialDirector:
     def touch(self,zone,context,*,now=None):
         now,ctx=self._now(now),_context(context)
         zone=ZONES.get(zone) if isinstance(zone,str) else None
-        if zone is None:return None
+        if zone is None or (zone=="book" and not (ctx.busy=="read" and ctx.stage=="hold")):
+            return None
         gap_event,_=self._gap(now)
         if _reason(ctx,touch=True) or now-self._last_touch<.65:return None
         last,count=self._zone_touches.get(zone,(-math.inf,0))
@@ -433,6 +461,7 @@ class SocialDirector:
         cancelled=self.cancel("touch",now=now) if self.active else gap_event
         busy=ctx.busy
         preserving=busy not in {"idle","social"}
+        reaction=""
         if busy in {"sleep","nap"}:
             if zone=="head" and count<=2:
                 emotion,options="pleased",("唔……再睡一小会儿。",)
@@ -440,6 +469,19 @@ class SocialDirector:
                 emotion,options=("annoyed",("唔……别挠那里嘛。",)) if count>=2 else ("startled",("喵？！",))
             else:
                 emotion,options="curious",("……嗯？",)
+        elif busy=="read" and ctx.stage in ("hold","reply"):
+            if zone=="book":
+                emotion="curious"
+                options=("你也想看看这页？","这页很好看呢。","喏，书在这儿。")
+                reaction="read_page"
+            elif zone in {"tail","ears"} or count>=3:
+                emotion="annoyed" if count>=2 or zone=="tail" else "startled"
+                options=("唔，等我读完嘛。","差一点忘了读到哪里。","喵，先让我看完这一页。")
+                reaction="read_disturbed"
+            else:
+                reaction=self._reaction(("read_glance","read_pleased"))
+                emotion="pleased" if reaction=="read_pleased" else "curious"
+                options=("嗯？你也在呀。","摸一下就好哦，我还没读完。","好啦，我继续看书喵。")
         elif busy in {"read","shop","eat","garden","weather","visitor","play","other"}:
             if zone in {"tail","ears"} or count>=3:
                 emotion="annoyed" if count>=2 or zone=="tail" else "startled"
@@ -447,7 +489,9 @@ class SocialDirector:
             else:
                 emotion,options="curious",("等我一下。",)
         elif zone=="head":
-            emotion,options=("annoyed",("好啦，让我喘口气嘛。",)) if count>=4 else ("pleased",("喵，摸头摸够了吗？",))
+            emotion,options=("annoyed",("好啦，让我喘口气嘛。","喵，头发都要乱啦。")) if count>=4 else ("pleased",("嗯嗯，舒服。","喵，今天也摸摸头呀。","就坐这里陪你一会儿。"))
+            if emotion=="pleased":
+                reaction=self._reaction(("pat","pleased"))
         elif zone=="tail":
             emotion,options=("annoyed",("哼，不许一直拽尾巴。",)) if count>=2 else ("startled",("尾巴！喵？！",))
         elif zone=="ears":
@@ -458,10 +502,12 @@ class SocialDirector:
             emotion,options=("annoyed",("好啦，歇一会儿嘛。",)) if count>=5 else ("playful",("喵，抓到啦。",))
         # Repeated clicks remain harmless: no scores, damage, debt or commands.
         self._set_mood(emotion,"touch:"+zone,now)
+        if emotion in ("annoyed","startled"):
+            self._next_due=max(self._next_due,now+90.)
         return SocialEvent("touch",emotion=emotion,
-                           line=self._line(options,ctx,now,chance=.55),
+                           line=self._line(options,ctx,now,chance=1. if zone=="book" else .82),
                            reason="busy_touch" if preserving else "local_touch",
                            cancelled_token=cancelled.token if cancelled else "",
-                           preserve_scene=preserving,zone=zone)
+                           preserve_scene=preserving,zone=zone,reaction=reaction)
 
     decide_touch=touch

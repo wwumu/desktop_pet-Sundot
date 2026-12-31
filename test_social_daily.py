@@ -50,11 +50,17 @@ class SocialDailyTests(unittest.TestCase):
         self.daily=self.open()
         self.assertEqual(self.daily.social_budget(),{"day":"2027-01-02","shown":4})
         for payload in ({"day":"2027-01-01","shown":1},{"day":"2027-01-02","shown":2},
-                        {"day":"2027-01-02","shown":5},{"day":"2028-01-01","shown":2},
+                        {"day":"2027-01-02","shown":7},{"day":"2028-01-01","shown":2},
                         {"day":"2027-01-02","shown":True},None):
             self.assertFalse(self.daily.record_social_budget(payload))
         self.daily.reset_habits()
         self.assertEqual(self.daily.social_budget()["shown"],4)
+        # V4.3 permits six genuinely confirmed invitations and retains the
+        # expanded count through reload; old saves with four still migrate.
+        self.at+=timedelta(days=1)
+        self.assertTrue(self.daily.record_social_budget({"day":"2027-01-02","shown":6}))
+        self.daily=self.open()
+        self.assertEqual(self.daily.social_budget()["shown"],6)
 
     def test_independent_days_same_day_dedup_and_decay(self):
         self.assertTrue(self.daily.record_social_play("ball",event_id="real1"))
