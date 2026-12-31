@@ -4,6 +4,7 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
 import time
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
@@ -210,19 +211,26 @@ class EconomyQt(unittest.TestCase):
 
     def test_actual_self_care_buy_eat_and_shop_job_no_duplicate_receipt(self):
         s,p,app=self.s,self.p,self.app
+        # Deliberately cross a local midnight instead of relying on the
+        # machine's current day to coincide with simulated receipt dates.
+        self.clock=datetime.now().replace(hour=23,minute=56,second=0,microsecond=0).timestamp()
+        s._life_clock(self.clock)
+        s.life["last_tick"]=self.clock
+        s.life["ambient_due"]=self.clock+10000
+        meal_day=datetime.fromtimestamp(self.clock).date().isoformat()
         empty(s,4);app.sync_pet_life();self.safe()
         self.assertTrue(p.can_self_care())
         with patch("state.random.choices",return_value=["seed"]):
             self.tick()
         self.assertEqual(app.last_life_result["event"],"food_purchased")
         self.assertEqual(s.life["coins"],1);self.assertEqual(s.life["foods"]["seed"],1)
-        self.assertEqual(self.fx.entries("food","seed"),[])
+        self.assertEqual(self.fx.entries("food","seed",day=meal_day),[])
         self.safe();self.tick()
         self.assertEqual(app.last_life_result["event"],"auto_eat")
         self.assertEqual(app.last_life_result["food_id"],"seed")
         self.assertEqual(s.life["foods"]["seed"],0)
         self.assertTrue(any(p._art.seat_groups.get(f,"").startswith("episode_eat_seed") for f,_,_ in p._clip))
-        self.assertEqual(sum(row.count for row in self.fx.entries("food","seed")),1)
+        self.assertEqual(sum(row.count for row in self.fx.entries("food","seed",day=meal_day)),1)
         self.fx.drain();self.safe()
         empty(s,1);app.sync_pet_life();self.safe()
         # No automatic new job while an actual read job is active.
@@ -244,6 +252,8 @@ class EconomyQt(unittest.TestCase):
         self.assertEqual(self.fx.entries("activity","shop"),[])
         self.assertEqual(s.life["activity"]["id"],"shop")
         # Hide, settle genuine old job once, never start a second offline.
+        completed_day=datetime.fromtimestamp(s.life["activity"]["ends_at"]).date().isoformat()
+        self.assertNotEqual(meal_day,completed_day)
         with patch("state.time.time",return_value=self.clock):
             app.toggle_pet()
         self.assertFalse(p.isVisible())
@@ -251,11 +261,12 @@ class EconomyQt(unittest.TestCase):
         self.assertEqual(s.life["coins"],8)
         self.assertEqual(s.life["completed"]["shop"],1)
         self.assertIsNone(s.life["activity"])
-        self.assertEqual(sum(row.count for row in self.fx.entries("activity","shop")),1)
+        self.assertEqual(sum(row.count for row in self.fx.entries("activity","shop",day=completed_day)),1)
         self.tick()
         self.assertEqual(s.life["coins"],8)
         self.assertIsNone(s.life["activity"])
-        self.assertEqual(sum(row.count for row in self.fx.entries("activity","shop")),1)
+        self.assertEqual(sum(row.count for day in app.journal.dates()
+                             for row in self.fx.entries("activity","shop",day=day)),1)
 
 if __name__=="__main__":
     unittest.main()
