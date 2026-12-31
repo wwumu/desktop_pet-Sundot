@@ -1,6 +1,7 @@
 """Local game rules and recoverable save for Sundot's little garden."""
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import json
 import math
@@ -9,9 +10,11 @@ import random
 import re
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from garden_ecology import restore_ecology, advance as advance_ecology, ecology_seed_rewards, eligible_visitors, stage as ecology_stage
 
@@ -135,6 +138,8 @@ LIFE_SECOND_REQUEST_THRESHOLD = 35.0
 LIFE_SNACK_COOLDOWN = 75.0
 LIFE_AUTO_WORK_COOLDOWN = 600.0
 LIFE_EMPTY_WALLET_WAIT = 180.0
+LIFE_SAVE_RETRY_SECONDS = 30.0
+JOURNAL_OUTBOX_LIMIT = 64
 
 SETTINGS = {"size": 1.0, "always_on_top": True, "position": None, "quiet": False,
             "life_auto": True, "life_bubbles": True, "life_frequency": "normal", "life_wander": False,
@@ -171,7 +176,8 @@ def _default() -> dict[str, Any]:
     return dict(version=VERSION, settings=dict(SETTINGS), seeds=["sunflower"], blooms=[],
                 pots=[None] * POTS, decor=["bed", "ball", "book"], slots=[None] * SLOTS,
                 journal={}, badges=[], claimed={}, path_best={}, catch_best=0,
-                memories={}, curated_wins={}, catch_achievements=[], life=_life_default(), bouquet_wins={}, bouquet_customers=[], ecology=restore_ecology())
+                memories={}, curated_wins={}, catch_achievements=[], life=_life_default(), bouquet_wins={}, bouquet_customers=[], ecology=restore_ecology(),
+                journal_outbox=[])
 
 
 def _integer(value: Any, default: int = 0, low: int = 0, high: int = 10**6) -> int:
@@ -198,6 +204,24 @@ def _name(value: Any) -> str:
 def _catalog(value: Any, valid: dict, base=()) -> list[str]:
     tail = value if isinstance(value, list) else []
     return list(dict.fromkeys([*base, *(x for x in tail if isinstance(x, str) and x in valid)]))
+
+
+def _restore_journal_outbox(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    result, seen = [], set()
+    for row in raw[-JOURNAL_OUTBOX_LIMIT:]:
+        if not isinstance(row, dict):
+            continue
+        kind, key, event_id, when = (row.get(k) for k in ("kind", "item", "id", "when"))
+        choices = LIFE_FOODS if kind == "food" else LIFE_ACTIVITIES if kind == "activity" else {}
+        if (not isinstance(key, str) or key not in choices or not isinstance(event_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}", event_id)
+                or event_id in seen or type(when) not in (int, float) or not 0 <= when <= 10**11):
+            continue
+        result.append({"kind": kind, "item": key, "id": event_id, "when": when})
+        seen.add(event_id)
+    return result
 
 
 def _restore(value: dict) -> dict:
@@ -271,6 +295,7 @@ def _restore(value: dict) -> dict:
     if isinstance(people, list):
         d["bouquet_customers"] = list(dict.fromkeys(x[:80] for x in people if isinstance(x,str) and x.strip()))[:1000]
     d["ecology"] = restore_ecology(value.get("ecology"))
+    d["journal_outbox"] = _restore_journal_outbox(value.get("journal_outbox"))
     raw_life = value.get("life")
     if isinstance(raw_life, dict):
         now = time.time()
@@ -303,15 +328,85 @@ def _restore(value: dict) -> dict:
                 start = _number(job.get("started_at"), now, 0., now)
                 end = _number(job.get("ends_at"), start + duration, start, start + duration)
                 life["activity"] = {"id": job_id, "started_at": start, "ends_at": end}
+                receipt = job.get("receipt_id")
+                if (isinstance(receipt, str) and
+                        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}", receipt)):
+                    life["activity"]["receipt_id"] = receipt
     return d
 
 
-def _read_save(path: Path) -> dict | None:
+@dataclass(frozen=True)
+class _SaveSource:
+    kind: str
+    data: dict | None = None
+
+
+@dataclass(frozen=True)
+class SaveResult:
+    primary_committed: bool
+    backup_ok: bool
+    warning: str = ""
+
+
+def _reject_json_constant(value: str):
+    raise ValueError(f"invalid JSON number: {value}")
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate save key")
+        result[key] = value
+    return result
+
+
+# A current save is a complete snapshot; only known legacy versions may
+# omit sections. Keep the leaf-level legacy normalization in _restore.
+_SAVE_SECTIONS = {
+    "settings": dict, "seeds": list, "blooms": list, "pots": list,
+    "decor": list, "slots": list, "journal": dict, "badges": list,
+    "claimed": dict, "path_best": dict, "life": dict, "ecology": dict,
+}
+
+
+def _read_save(path: Path) -> _SaveSource:
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-        return data if isinstance(data, dict) else None
-    except (OSError, UnicodeError, ValueError, RecursionError):
-        return None
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return _SaveSource("missing")
+    except OSError:
+        return _SaveSource("unavailable")
+    except UnicodeError:
+        return _SaveSource("invalid")
+    try:
+        data = json.loads(text, object_pairs_hook=_unique_json_object,
+                          parse_constant=_reject_json_constant)
+        if not isinstance(data, dict):
+            return _SaveSource("invalid")
+        version = data.get("version", 0)
+        if type(version) is not int or version < 0:
+            return _SaveSource("invalid")
+        if version > VERSION:
+            return _SaveSource("future")
+        if version < VERSION:
+            if any(isinstance(data.get(k), kind) for k, kind in _SAVE_SECTIONS.items()):
+                return _SaveSource("legacy", data)
+            return _SaveSource("invalid")
+        if any(not isinstance(data.get(k), kind) for k, kind in _SAVE_SECTIONS.items()):
+            return _SaveSource("invalid")
+        life = data["life"]
+        foods = life.get("foods")
+        fullness = life.get("fullness")
+        if (type(life.get("coins")) is not int or not 0 <= life["coins"] <= 999999
+                or type(fullness) not in (int, float) or not 0 <= fullness <= 100
+                or not isinstance(foods, dict)
+                or any(type(foods.get(k)) is not int or not 0 <= foods[k] <= 99 for k in LIFE_FOODS)
+                or len(data["pots"]) != POTS or len(data["slots"]) != SLOTS):
+            return _SaveSource("invalid")
+        return _SaveSource("current", data)
+    except (TypeError, ValueError, RecursionError):
+        return _SaveSource("invalid")
 
 
 def _atomic_text(path: Path, text: str) -> None:
@@ -324,11 +419,12 @@ def _atomic_text(path: Path, text: str) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(name, path)
+        name = None
     finally:
         if name:
             try:
                 os.unlink(name)
-            except FileNotFoundError:
+            except OSError:
                 pass
 
 
@@ -339,13 +435,15 @@ class GameState:
         self.path = Path(path)
         self.backup = self.path.with_suffix(self.path.suffix + ".bak")
         primary = _read_save(self.path)
-        saved = primary if primary is not None else _read_save(self.backup)
-        self.recovered = primary is None and saved is not None
+        backup = _read_save(self.backup)
+        saved = primary.data if primary.data is not None else backup.data
+        self.recovered = primary.data is None and saved is not None
         self.data = _restore(saved) if saved is not None else _default()
         self.settings = self.data["settings"]
-        self.save_warning = "存档已从备份恢复。" if self.recovered else ""
-        if primary is None and saved is None and (self.path.exists() or self.backup.exists()):
-            self.save_warning = "未能读取旧存档，当前使用新庭院。"
+        self._load_write_block = self._protection_warning(primary, backup)
+        self.save_warning = (self._load_write_block or
+                             ("存档已从备份恢复。" if self.recovered else ""))
+        self.last_save_result = SaveResult(False, backup.data is not None, self.save_warning)
         self._sleeping = False
         self._last_feed = -math.inf
         self._last_interaction: str | None = None
@@ -355,8 +453,14 @@ class GameState:
         self._empty_wallet_since = None
         self._life_frequency = self.settings["life_frequency"]
         self._life_save_at = time.time()
+        self._life_retry_at = 0.0
+        self._life_clock_sample: tuple[float, float | None] | None = None
         self._sync_ecology(advance=False)
         self.refresh_memories(recovering=True)
+
+    @property
+    def save_read_only(self) -> bool:
+        return bool(self._load_write_block)
 
     @property
     def life(self) -> dict[str, Any]:
@@ -447,23 +551,51 @@ class GameState:
             self._flower_unlocks()
         return events
 
+    @staticmethod
+    def _protection_warning(primary: _SaveSource, backup: _SaveSource) -> str:
+        if "future" in (primary.kind, backup.kind):
+            return "检测到较新版本的存档，本版本只读，原文件未改动。"
+        if "unavailable" in (primary.kind, backup.kind):
+            return "存档暂时无法读取，已暂停写入；请检查权限后重新打开。"
+        if (primary.data is None and backup.data is None
+                and (primary.kind != "missing" or backup.kind != "missing")):
+            return "未能读取旧存档，已暂停写入以保留原文件。"
+        return ""
+
+    def _save_result(self, primary: bool, backup: bool, warning: str = "") -> bool:
+        self.save_warning = warning
+        self.last_save_result = SaveResult(primary, backup, warning)
+        return primary
+
     def save(self) -> bool:
+        # A temporarily unreadable/future save at launch might be newer
+        # than our in-memory state. Never overwrite it in this session.
+        if self._load_write_block:
+            return self._save_result(False, self.last_save_result.backup_ok, self._load_write_block)
+        primary, backup = _read_save(self.path), _read_save(self.backup)
+        protect = self._protection_warning(primary, backup)
+        if protect:
+            return self._save_result(False, backup.data is not None, protect)
         self._sync_ecology(advance=False)
         self.refresh_memories()
         try:
+            blob = json.dumps(self.data, ensure_ascii=False, indent=2, allow_nan=False)
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            # Never turn a corrupted primary into the only viable backup.
-            previous = _read_save(self.path)
-            if previous is not None:
-                _atomic_text(self.backup, json.dumps(previous, ensure_ascii=False, indent=2))
-            _atomic_text(self.path, json.dumps(self.data, ensure_ascii=False, indent=2, allow_nan=False))
-            if not self.backup.exists():
-                _atomic_text(self.backup, json.dumps(self.data, ensure_ascii=False, indent=2, allow_nan=False))
+            _atomic_text(self.path, blob)
         except (OSError, ValueError, TypeError, RecursionError):
-            self.save_warning = "存档暂未写入，请检查文件夹权限后再试。"
-            return False
-        self.save_warning = ""
-        return True
+            return self._save_result(False, backup.data is not None,
+                                     "存档暂未写入，请检查文件夹权限后再试。")
+        # The primary is now committed even if backup rotation fails.
+        # Keep a validated fallback untouched when restoring a bad primary.
+        try:
+            if primary.data is not None:
+                _atomic_text(self.backup, json.dumps(primary.data, ensure_ascii=False,
+                                                     indent=2, allow_nan=False))
+            elif backup.data is None:
+                _atomic_text(self.backup, blob)
+        except (OSError, ValueError, TypeError, RecursionError):
+            return self._save_result(True, False, "主存档已保存，但备份更新失败。")
+        return self._save_result(True, True)
 
     def _add(self, field: str, key: str) -> bool:
         if key not in self.data[field]:
@@ -535,8 +667,55 @@ class GameState:
             self.save()
         return self._garden_reaction(result["animation"], result["text"])
 
+    def activity_identity(self) -> str | None:
+        job = self.life["activity"]
+        if job is None:
+            return None
+        return job.get("receipt_id", f"activity:{job['id']}:{job['started_at']:.6f}")
+
     def _life_clock(self, now: float | None = None) -> float:
-        return time.time() if now is None else _number(now, time.time(), 0., 10**11)
+        wall = time.time()
+        explicit = now is not None
+        now = _number(now, wall, 0., 10**11) if explicit else wall
+        mono = None if explicit else time.monotonic()
+        previous = self._life_clock_sample
+        self._life_clock_sample = (now, mono)
+        if previous is None:
+            return now
+        elapsed = now - previous[0]
+        # Preserve elapsed live time across a backward wall-clock change.
+        # An explicitly supplied clock is useful in tests and can establish a
+        # known backward jump, but must not be mixed with real elapsed time.
+        real_elapsed = (max(0., mono - previous[1])
+                        if mono is not None and previous[1] is not None else 0.)
+        shift = elapsed - real_elapsed
+        if shift < -2.0:
+            self._rebase_life_clock(shift)
+        return now
+
+    def _rebase_life_clock(self, shift: float) -> None:
+        life = self.life
+        for key in ("last_tick", "last_ate", "last_request", "last_ambient",
+                    "ambient_due", "last_activity_update", "last_auto_work"):
+            if life.get(key, 0.) > 0:
+                life[key] = max(0., life[key] + shift)
+        job = life["activity"]
+        if job is not None:
+            # A displayed schedule rebases; its identity and previously
+            # committed journal facts never change with the wall clock.
+            job["receipt_id"] = self.activity_identity()
+            for key in ("started_at", "ends_at"):
+                job[key] = max(0., job[key] + shift)
+        if self._empty_wallet_since is not None:
+            self._empty_wallet_since = max(0., self._empty_wallet_since + shift)
+        if self._life_retry_at:
+            self._life_retry_at = max(0., self._life_retry_at + shift)
+        self._life_save_at = max(0., self._life_save_at + shift)
+        ecology = self.data["ecology"]
+        ecology["last_update"] = max(0., ecology["last_update"] + shift)
+        for pot in self.pots:
+            if pot is not None and pot["ready_at"] > 0:
+                pot["ready_at"] = max(0., pot["ready_at"] + shift)
 
     def _life_response(self, animation: str, text: str, event: str, *, ok: bool = True,
                        automatic: bool = False) -> dict:
@@ -547,15 +726,61 @@ class GameState:
         self.sync_sleeping(animation == "sleep")
         return life_reaction(animation, text, event, ok=ok)
 
-    def _life_save(self, now: float | None = None) -> None:
-        if self.save():
-            self._life_save_at = self._life_clock(now)
+    def _life_save(self, now: float | None = None) -> bool:
+        committed = self.save()
+        if committed:
+            self._life_save_at = time.time() if now is None else now
+            self._life_retry_at = 0.0
+        return committed
+
+    def _life_checkpoint(self):
+        # Roll back just this action, preserving live panel references.
+        fields = ("life", "ecology", "pots", "seeds", "blooms",
+                  "decor", "badges", "memories", "journal", "journal_outbox")
+        return ({key: deepcopy(self.data[key]) for key in fields}, self._empty_wallet_since)
+
+    def _commit_life(self, checkpoint, now) -> bool:
+        if self._life_save(now):
+            return True
+        values, self._empty_wallet_since = checkpoint
+        for key, previous in values.items():
+            target = self.data[key]
+            if isinstance(previous, dict):
+                target.clear()
+                target.update(previous)
+            else:
+                target[:] = previous
+        self._life_retry_at = now + LIFE_SAVE_RETRY_SECONDS
+        return False
+
+    def _life_save_failed(self, *, automatic=False) -> dict:
+        warning = self.save_warning or "存档暂未写入。"
+        return life_reaction("idle", "" if automatic else f"本次操作没有生效。{warning}",
+                             "life_save_failed", ok=False)
+
+    def _queue_journal(self, kind: str, item: str, receipt_id: str, when: float) -> None:
+        # The diary is optional: bound retry memory without blocking
+        # feeding or paying rewards if its separate file cannot be written.
+        outbox = self.data["journal_outbox"]
+        outbox.append({"kind": kind, "item": item, "id": receipt_id, "when": when})
+        del outbox[:-JOURNAL_OUTBOX_LIMIT]
+
+    def pending_journal(self) -> tuple[dict, ...]:
+        return tuple(row.copy() for row in self.data["journal_outbox"])
+
+    def acknowledge_journal(self, receipt_id: str) -> None:
+        outbox = self.data["journal_outbox"]
+        outbox[:] = [row for row in outbox if row["id"] != receipt_id]
+        # No extra synchronous write: the diary dedupes replay if it is
+        # reloaded before this acknowledgement reaches the next main save.
 
     def _settle_activity(self, now: float, *, automatic: bool) -> dict | None:
         job = self.life["activity"]
         if job is None or now < job["ends_at"]:
             return None
         job_id = job["id"]
+        checkpoint = self._life_checkpoint()
+        receipt_id = self.activity_identity()
         name, _, coins, _, _ = LIFE_ACTIVITIES[job_id]
         # Clear the completed activity before allowing another tick; only once.
         self.life["activity"] = None
@@ -574,7 +799,9 @@ class GameState:
         self.life["last_ambient"] = now
         self.life["last_activity_update"] = now
         self.life["ambient_due"] = now + 65.
-        self._life_save(now)
+        self._queue_journal("activity", job_id, receipt_id, job["ends_at"])
+        if not self._commit_life(checkpoint, now):
+            return self._life_save_failed(automatic=automatic)
         if job_id == "nap":
             line = "唔……睡饱了！做了一个装满花瓣的梦。"
         elif job_id == "garden":
@@ -584,7 +811,7 @@ class GameState:
         else:
             line = f"读完一段绘本，收好书签和 {coins} 枚小零钱。"
         result=self._life_response("happy", line, "activity_complete", automatic=automatic)
-        result.update(activity_id=job_id,receipt_id=f"activity:{job_id}:{job['started_at']:.6f}",
+        result.update(activity_id=job_id,receipt_id=receipt_id,
                       completed_at=job["ends_at"])
         return result
 
@@ -598,11 +825,13 @@ class GameState:
             return life_reaction("idle", "零食篮已经很满啦。", "purchase_denied", ok=False)
         if self.life["coins"] < price * quantity:
             return life_reaction("idle", "零钱暂时不够。可以等花店值班结束后再补零食。", "purchase_denied", ok=False)
+        checkpoint = self._life_checkpoint()
         self.life["coins"] -= price * quantity
         self._empty_wallet_since=None
         stock[food_id] += quantity
         self.life["request_stage"] = 0
-        self._life_save(now)
+        if not self._commit_life(checkpoint, now):
+            return self._life_save_failed(automatic=automatic)
         if automatic:
             return self._life_response("happy",f"自己花了 {price * quantity} 枚零钱，买了 {quantity} 份{name}。","food_purchased",automatic=True)
         return life_reaction("happy",f"零食篮新增 {quantity} 份{name}。","food_purchased")
@@ -627,6 +856,7 @@ class GameState:
             return life_reaction("idle", "", "feed_skipped", ok=False)
         if self.life["fullness"] >= 96.:
             return self._life_response("shy", "肚子圆圆的，待会再吃吧。", "feed_skipped", ok=False, automatic=automatic)
+        checkpoint = self._life_checkpoint()
         name, _, fullness, _ = LIFE_FOODS[chosen]
         stock[chosen] -= 1
         self.life["fullness"] = min(100., self.life["fullness"] + fullness)
@@ -640,13 +870,16 @@ class GameState:
         self.life["last_ate"] = now
         self.life["last_ambient"] = now
         self.life["ambient_due"] = now + 65.
-        self._life_save(now)
+        receipt_id = f"food:{chosen}:{uuid4().hex}"
+        self._queue_journal("food", chosen, receipt_id, now)
+        if not self._commit_life(checkpoint, now):
+            return self._life_save_failed(automatic=automatic)
         if automatic:
             line = f"有点饿，自己从零食篮里拿了一份{name}。咔嚓！"
         else:
             line = f"收到{name}！" + self._line("feed", "咔嚓。证据消失了。", "把好味道收藏进肚子里。", "想给院里的小鸟留一点碎屑。")
         result=self._life_response("eat", line, "auto_eat" if automatic else "feed", automatic=automatic)
-        result.update(food_id=chosen,receipt_id=f"food:{chosen}:{now:.6f}",consumed_at=now)
+        result.update(food_id=chosen,receipt_id=receipt_id,consumed_at=now)
         return result
 
     def begin_activity(self, activity_id: str, *, now: float | None = None, automatic: bool = False) -> dict:
@@ -654,16 +887,22 @@ class GameState:
         if activity_id not in LIFE_ACTIVITIES:
             return life_reaction("idle", "没有这个生活活动。", "activity_denied", ok=False)
         prior = self._settle_activity(now, automatic=False)
+        if prior is not None and not prior.get("ok"):
+            return prior
         if self.life["activity"] is not None:
             return life_reaction("idle", "她还在忙当前的小事，可以等结束或者取消。", "activity_denied", ok=False)
         name, duration, _, animation, _ = LIFE_ACTIVITIES[activity_id]
-        self.life["activity"] = {"id": activity_id, "started_at": now, "ends_at": now + duration}
+        checkpoint = self._life_checkpoint()
+        self.life["activity"] = {"id": activity_id, "started_at": now, "ends_at": now + duration,
+                                 "receipt_id": f"activity:{activity_id}:{uuid4().hex}"}
         self.life["last_activity_update"] = now
         if automatic:
             self.life["last_auto_work"] = now
-        self._life_save(now)
-        line = "零钱不多啦，我去小花店扎几束花，回来买点心。" if automatic else f"准备{ name }啦！" + ("刚才的小事已经结算。" if prior else "")
-        result=self._life_response(animation, line, "activity_start",automatic=automatic)
+        if self._commit_life(checkpoint, now):
+            line = "零钱不多啦，我去小花店扎几束花，回来买点心。" if automatic else f"准备{ name }啦！" + ("刚才的小事已经结算。" if prior else "")
+            result=self._life_response(animation, line, "activity_start",automatic=automatic)
+        else:
+            result = self._life_save_failed(automatic=automatic)
         if prior is not None:
             # A new explicit activity may settle an already elapsed one.
             # Preserve that genuine completion receipt for local journals;
@@ -679,9 +918,11 @@ class GameState:
             return done
         if self.life["activity"] is None:
             return life_reaction("idle", "现在没有安排生活活动。", "activity_denied", ok=False)
+        checkpoint = self._life_checkpoint()
         self.life["activity"] = None
         self.life["ambient_due"] = now + 65.
-        self._life_save(now)
+        if not self._commit_life(checkpoint, now):
+            return self._life_save_failed()
         return self._life_response("sit", "不急，今天做一半也没关系。没有扣零钱。", "activity_cancel")
 
     def buy_wearable(self, item_id: str) -> dict:
@@ -692,18 +933,24 @@ class GameState:
             return life_reaction("idle", "这件装扮已经收藏啦。", "purchase_denied", ok=False)
         if self.life["coins"] < price:
             return life_reaction("idle", "还缺一点零钱，不着急。", "purchase_denied", ok=False)
+        now = self._life_clock()
+        checkpoint = self._life_checkpoint()
         self.life["coins"] -= price
         self._empty_wallet_since=None
         self.life["owned"].append(item_id)
         self.life["equipped"] = item_id
-        self._life_save()
+        if not self._commit_life(checkpoint, now):
+            return self._life_save_failed()
         return self._life_response("happy", f"换上{name}了，看看合不合适？", "wearable_purchased")
 
     def equip_wearable(self, item_id: str | None) -> dict:
         if item_id is not None and item_id not in self.life["owned"]:
             return life_reaction("idle", "这件装扮还没有收藏。", "equip_denied", ok=False)
+        now = self._life_clock()
+        checkpoint = self._life_checkpoint()
         self.life["equipped"] = item_id
-        self._life_save()
+        if not self._commit_life(checkpoint, now):
+            return self._life_save_failed()
         return self._life_response("wave", f"戴好{LIFE_WEARABLES[item_id][0]}啦。" if item_id else "换回原来的样子。", "wearable_equipped")
 
     def buy_decor(self, key: str) -> dict:
@@ -715,10 +962,13 @@ class GameState:
         if self.life["coins"] < price:
             line="零钱暂时不够；这件纯装饰可以等攒够再买。" if key in SHOP_ONLY_DECOR else "零钱暂时不够。原来的玩法也会免费解锁它哦。"
             return life_reaction("idle",line,"purchase_denied",ok=False)
+        now = self._life_clock()
+        checkpoint = self._life_checkpoint()
         self.life["coins"] -= price
         self._empty_wallet_since=None
         self._add("decor", key)
-        self._life_save()
+        if not self._commit_life(checkpoint, now):
+            return self._life_save_failed()
         return self._life_response("happy", f"{DECOR[key][0]}已送到庭院，可以去摆放了！", "decor_purchased")
 
     def life_tick(self, now: float | None = None, *, online: bool = True,
@@ -752,6 +1002,8 @@ class GameState:
             self._empty_wallet_since = now
         self._life_online = online
         life["last_tick"] = now
+        if now < self._life_retry_at:
+            return None
         ecology = self.data["ecology"]
         prior_update = ecology.get("last_update", now)
         growing = any(c and c.get("type") == "flower" and c.get("progress", 0.) < 100 for c in ecology.get("cells", []))
@@ -819,18 +1071,7 @@ class GameState:
                         if stage == 0 else "肚子有点空，不过不用着急。慢慢攒够零钱就好。")
                 return self._life_response("curious", line, "food_request", automatic=True)
         job = life["activity"]
-        if job is not None:
-            # During arranged activities, occasional appropriate poses instead of
-            # unrelated random chatter. Finishing never requires presence.
-            frequency = self.settings.get("life_frequency", "normal")
-            interval = {"lively": 45, "normal": 90, "quiet": 150}.get(frequency, 90)
-            if now - life["last_activity_update"] >= interval:
-                life["last_activity_update"] = now
-                self._life_save(now)
-                name, _, _, animation, _ = LIFE_ACTIVITIES[job["id"]]
-                line = f"正在{name}，再等我一小会儿。" if frequency == "lively" and job["id"] != "nap" else ""
-                return self._life_response(animation, line, "activity_progress", automatic=True)
-        elif now >= life["ambient_due"]:
+        if job is None and now >= life["ambient_due"]:
             life["last_ambient"] = now
             lo, hi = LIFE_FREQUENCIES.get(self.settings.get("life_frequency"), LIFE_FREQUENCIES["normal"])
             life["ambient_due"] = now + random.uniform(lo, hi)

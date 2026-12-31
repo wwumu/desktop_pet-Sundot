@@ -253,6 +253,9 @@ class LifeWindow(QDialog):
         self.receipt = _label("把一份小心意留在今天。", "receipt", wrap=True)
         self.receipt.setProperty("ok", True)
         root.addWidget(self.receipt)
+        self.save_note = _label("", "receipt", wrap=True)
+        self.save_note.setProperty("ok", False)
+        root.addWidget(self.save_note)
         self.clock = QTimer(self, interval=1000)
         self.clock.timeout.connect(self.refresh_clock)
         self.refresh()
@@ -446,7 +449,9 @@ class LifeWindow(QDialog):
         label="习惯偏好" if method=="reset_habits" else "生活记忆"
         if QMessageBox.question(self,"重置生活记录",
                 f"清除这份{label}？不会清除庭院、小游戏或库存进度。") == QMessageBox.StandardButton.Yes:
-            self.on_daily_action(method)
+            if self.on_daily_action(method) is False:
+                QMessageBox.warning(self, "生活记录未改动",
+                                    "本次清除未能保存，原有记录仍保留。请检查存档文件后再试。")
             self.refresh()
 
     def _refresh_daily(self):
@@ -521,6 +526,8 @@ class LifeWindow(QDialog):
         if event in {"ambient","activity_progress"}:
             return
         line=result.get("text","")
+        if event == "life_save_failed" and not line:
+            line = f"本次操作没有生效。{self.state.save_warning}"
         if not line:
             line={"activity_complete":"小事已经完成，零钱和记录已结算。",
                   "auto_eat":"Sundot 已经自己吃了一份零食。"}.get(event,"")
@@ -549,6 +556,9 @@ class LifeWindow(QDialog):
 
     def refresh(self):
         life=self.state.life
+        warning = self.state.save_warning
+        self.save_note.setText(warning)
+        self.save_note.setVisible(bool(warning))
         coins=life["coins"]
         self.coin_label.setText(f"{coins} 枚零钱")
         self.stock_label.setText(f"零食篮 · {sum(life['foods'].values())} 份")

@@ -345,6 +345,29 @@ def _blank(seed=None):
                 social_budget={}, social_preferences={})
 
 
+def _over_nested(text: str, limit: int = 32) -> bool:
+    # Check before JSON decoding so even deeply nested arrays accepted by
+    # some interpreter versions remain inert. Brackets in strings are data.
+    depth, quoted, escaped = 0, False, False
+    for char in text:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == chr(92):
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif char in "]}":
+            depth -= 1
+    return False
+
+
 class DailyLife:
     """Bounded game-local JSON sidecar; does not touch inventory/main save."""
     def __init__(self, path=None, *, wall=datetime.now, clock=time.monotonic, rng=None):
@@ -359,11 +382,7 @@ class DailyLife:
         self._write_disabled = False
         self.last_save_error = None
         if self.path is not None:
-            if self.path.exists():
-                self._load()
-            else:
-                # Even a fresh untouched day keeps the same random seed.
-                self._save()
+            self._load()
 
     def _now(self, at=None):
         value = self.wall() if at is None else at
@@ -373,9 +392,16 @@ class DailyLife:
 
     def _load(self):
         try:
-            if self.path.stat().st_size > MAX_FILE_BYTES:
+            with self.path.open("rb") as file:
+                content = file.read(MAX_FILE_BYTES + 1)
+            if len(content) > MAX_FILE_BYTES:
+                self._write_disabled = True
                 raise ValueError("daily-life sidecar too large")
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            text = content.decode("utf-8")
+            if _over_nested(text):
+                self._write_disabled = True
+                raise ValueError("daily-life sidecar too deeply nested")
+            raw = json.loads(text)
             if not isinstance(raw, dict):
                 raise ValueError("invalid daily-life sidecar")
             if raw.get("schema") != SCHEMA:
@@ -452,18 +478,30 @@ class DailyLife:
             if last_speech is not None:
                 out["last_weather_speech"] = last_speech.isoformat(timespec="seconds")
             self._data = out
-        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
-            # Corrupt old data can be repaired on a confirmed event; never
-            # clobber an unsupported future schema or any main game save.
+        except FileNotFoundError:
+            # Even a fresh untouched day keeps the same random seed.
+            self._save()
+        except (OSError, UnicodeError, RecursionError) as exc:
+            # An inaccessible or structurally unmanageable original must
+            # not be overwritten merely because normal activity continued.
+            self._write_disabled = True
+            self.last_save_error = str(exc)
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            # Preserve the historical repair-on-confirmed-event behavior for
+            # syntactic damage, but future schema remains read-only.
             self.last_save_error = str(exc)
 
-    def _save(self):
-        if self.path is None or self._write_disabled:
-            return
+    def _save(self, candidate=None) -> bool:
+        target = self._data if candidate is None else candidate
+        if self._write_disabled:
+            return False
+        if self.path is None:
+            self._data = target
+            return True
         temp = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            blob = json.dumps(self._data, ensure_ascii=False, separators=(",", ":"))
+            blob = json.dumps(target, ensure_ascii=False, separators=(",", ":"))
             if len(blob.encode("utf-8")) > MAX_FILE_BYTES:
                 raise ValueError("daily-life sidecar bound exceeded")
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
@@ -474,9 +512,12 @@ class DailyLife:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(temp, self.path)
+            self._data = target
             self.last_save_error = None
-        except (OSError, ValueError, TypeError) as exc:
+            return True
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
             self.last_save_error = str(exc)
+            return False
         finally:
             if temp is not None:
                 try:
@@ -932,16 +973,18 @@ class DailyLife:
         self._save()
         return changed
 
-    def reset_habits(self):
-        self._data["habits"] = {}
-        self._data["social_preferences"] = {}
+    def reset_habits(self) -> bool:
+        candidate = self._data | {"habits": {}, "social_preferences": {}}
+        if not self._save(candidate):
+            return False
         self._player_throttle.clear()
-        self._save()
+        return True
 
-    def clear_memories(self):
-        # Does not delete actual game progress or cooldowns.
-        self._data["memories"] = []
-        self._data["history"] = []
-        self._data["bookmark"] = False
+    def clear_memories(self) -> bool:
+        # Do not change the visible data or chat summary until the file
+        # commits. This does not delete game progress or cooldowns.
+        candidate = self._data | {"memories": [], "history": [], "bookmark": False}
+        if not self._save(candidate):
+            return False
         self._live.clear()
-        self._save()
+        return True

@@ -193,7 +193,7 @@ class SundotApp(QObject):
         self._social_completed_ids=deque(maxlen=32)
         # Offline *actual* scheduled completions are legitimate domain
         # receipts. We never reconstruct guessed activities/flowers.
-        self._journal_receipt(self.last_life_result)
+        self._drain_journal_outbox()
         # Historical progress is a baseline, not a current encounter. Do not
         # create new memories for events that happened during a closed session.
         self._observed_flowers = set(self.state.desktop_context().get("flower_discovered",()))
@@ -354,8 +354,10 @@ class SundotApp(QObject):
         from state import LIFE_FOODS, LIFE_ACTIVITIES, life_fullness_label
         from life import activity_brief, seconds_text
         life = self.state.life
-        wellbeing = life_fullness_label(life['fullness'])
-        self.status_action.setText(f"{wellbeing} · 零钱 {life['coins']}")
+        wellbeing = life_fullness_label(life["fullness"])
+        save_warning = self.state.save_warning
+        self.status_action.setText(f"{wellbeing} · 零钱 {life['coins']}" +
+                                   (f" · {save_warning}" if save_warning else ""))
         for key, action in self.food_actions.items():
             name, _, _, _ = LIFE_FOODS[key]
             count = life["foods"][key]
@@ -752,12 +754,13 @@ class SundotApp(QObject):
             context["history"]=self.daily.recent_history()[-8:]
         return context
 
-    def daily_action(self, method: str) -> None:
-        if method=="reset_habits":
-            self.daily.reset_habits()
-        elif method=="clear_memories":
-            self.daily.clear_memories()
+    def daily_action(self, method: str) -> bool:
+        if method == "reset_habits":
+            return self.daily.reset_habits()
+        if method == "clear_memories" and self.daily.clear_memories():
             self._chat_recent_activities.clear()
+            return True
+        return False
 
     def _journal_event(self,kind,item,event_id,*,when=None):
         if self.journal.record(kind,item,event_id,when=when):
@@ -765,18 +768,24 @@ class SundotApp(QObject):
             if panel is not None and panel.isVisible():
                 panel.refresh()
 
-    def _journal_receipt(self,result):
-        if not isinstance(result,dict) or result.get("ok") is not True:
+    def _drain_journal_outbox(self):
+        changed = False
+        # A damaged diary deliberately keeps its original bytes. Retry
+        # committed receipts after it becomes available again.
+        if self.journal.load_error or self.state.save_read_only:
             return
-        event_id=result.get("receipt_id")
-        if not isinstance(event_id,str) or not event_id:
-            return
-        if result.get("event") in {"feed","auto_eat"} and result.get("food_id") in _CHAT_FOODS:
-            self._journal_event("food",result["food_id"],event_id,when=result.get("consumed_at"))
-        elif result.get("event")=="activity_complete" and result.get("activity_id") in _CHAT_ACTIVITIES:
-            # The persisted job's actual due time is the domain completion
-            # time even when the first settlement is on another local day.
-            self._journal_event("activity",result["activity_id"],event_id,when=result.get("completed_at"))
+        for receipt in self.state.pending_journal():
+            saved = self.journal.record(receipt["kind"], receipt["item"],
+                                        receipt["id"], when=receipt["when"])
+            if self.journal.last_error:
+                break
+            # Already seen, opted out, or outside retention is not a
+            # storage error and must not be replayed indefinitely.
+            self.state.acknowledge_journal(receipt["id"])
+            changed = changed or saved
+        panel = getattr(self, "panels", {}).get("journal")
+        if changed and panel is not None and panel.isVisible():
+            panel.refresh()
 
     def _social_completed(self,toy,token):
         if not isinstance(token,str) or token in self._social_completed_ids or toy not in ("ball","paper_butterfly"):
@@ -790,11 +799,11 @@ class SundotApp(QObject):
         self._journal_event("toy",toy,receipt)
 
     def _record_receipt(self,result:dict | None) -> None:
-        if isinstance(result,dict) and result.get("event")=="activity_start":
+        if isinstance(result,dict):
             settled=result.get("settled_activity")
             if isinstance(settled,dict) and settled.get("event")=="activity_complete":
                 self._record_receipt(settled)
-        self._journal_receipt(result)
+        self._drain_journal_outbox()
         if not (result and self.pet.isVisible()):
             return
         if result.get("event")=="activity_complete" and result.get("ok") is True:
@@ -907,6 +916,8 @@ class SundotApp(QObject):
         if not visible:
             return
         event = result.get("event") if result else None
+        if event == "life_save_failed":
+            return # warning is shown in the menu/life panel; no success animation
         if event and event not in {"ambient", "activity_progress"}:
             # The state has already settled the real action. Queue the visual
             # receipt independently of optional desktop vignettes.
@@ -1043,7 +1054,8 @@ class SundotApp(QObject):
         if chat is not None:
             chat.shutdown()
         try:
-            self._journal_receipt(self.state.life_tick(online=False))
+            self.state.life_tick(online=False)
+            self._drain_journal_outbox()
             self.persist()
         except OSError:
             LOG.exception("Could not save on exit.")

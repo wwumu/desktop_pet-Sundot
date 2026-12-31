@@ -103,10 +103,15 @@ class EconomyRules(unittest.TestCase):
         self.s=s=GameState(self.fx.path)
         self.assertEqual(s.life["last_auto_work"],started)
         s.life["ambient_due"]=self.fx.now+10000
-        self.tick();self.tick()
+        self.assertIsNone(self.tick()) # first online tick
+        request=self.tick()
+        self.assertEqual(request["event"],"food_request")
         self.assertIsNone(s.life["activity"])
         self.assertEqual(s.life["coins"],1)
-        self.tick(LIFE_AUTO_WORK_COOLDOWN) # stale wake resets eligibility
+        # The request retimes the ambient pool; exclude it after the event,
+        # not only before it, since a random idle nap legitimately gates work.
+        s.life["ambient_due"]=self.fx.now+10000
+        self.assertIsNone(self.tick(LIFE_AUTO_WORK_COOLDOWN)) # continuity gap
         result=self.tick()
         self.assertEqual(result["event"],"activity_start")
         self.assertEqual(s.life["activity"]["id"],"shop")
