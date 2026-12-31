@@ -171,6 +171,20 @@ class Reliability(unittest.TestCase):
             self.assertIsNone(s.life_tick(online=False))
             self.assertEqual(s.life["coins"], 27)
 
+    def test_nested_auto_meal_keeps_tick_sample_for_small_wall_rewind(self):
+        wall, mono = [1_700_000_000.0], [100.0]
+        with patch("state.time.time", side_effect=lambda: wall[0]), \
+                patch("state.time.monotonic", side_effect=lambda: mono[0]):
+            s = GameState(self.path)
+            s.life["fullness"] = 30.
+            self.assertEqual(s.life_tick()["event"], "auto_eat")
+            first = s.life["last_ate"]
+            wall[0] += 10
+            mono[0] += 15
+            self.assertIsNone(s.life_tick())
+            self.assertEqual(s.life["last_ate"], first-5)
+            self.assertEqual(s.life["foods"]["cookie"], 3)
+
     def test_sidecar_deep_json_and_failed_clear_preserve_original(self):
         path = self.root / "daily-life.json"
         huge = b"["*2000+b"0"+b"]"*2000

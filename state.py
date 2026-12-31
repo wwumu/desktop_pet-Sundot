@@ -679,6 +679,10 @@ class GameState:
         now = _number(now, wall, 0., 10**11) if explicit else wall
         mono = None if explicit else time.monotonic()
         previous = self._life_clock_sample
+        if explicit and previous is not None and now == previous[0]:
+            # Delegated actions inside a tick reuse its normalized wall
+            # instant. Preserve that tick's independent monotonic sample.
+            return now
         self._life_clock_sample = (now, mono)
         if previous is None:
             return now
